@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Mem Trace Viewer</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark" aria-hidden="true">M</span>
+      <div>
+        <h1>Mem Trace Viewer</h1>
+        <p>服务器端只读轨迹查看器</p>
+      </div>
+    </div>
+    <div id="run-header" class="run-header"><span class="muted">正在读取运行索引…</span></div>
+  </header>
+
+  <main class="shell">
+    <aside class="task-panel" aria-label="任务列表">
+      <section class="run-summary card" id="run-summary">
+        <p class="eyebrow">RUN</p>
+        <h2>正在加载</h2>
+        <p class="muted">读取 manifest、trace 索引和报告。</p>
+      </section>
+
+      <section class="filters" aria-label="任务筛选">
+        <label>
+          <span>搜索任务</span>
+          <input id="task-search" type="search" placeholder="任务、task_id、领域…" autocomplete="off">
+        </label>
+        <div class="filter-row">
+          <label>
+            <span>状态</span>
+            <select id="status-filter">
+              <option value="">全部</option>
+              <option value="completed">完成</option>
+              <option value="error">错误</option>
+              <option value="incomplete">未完成</option>
+            </select>
+          </label>
+          <label>
+            <span>领域</span>
+            <select id="domain-filter"><option value="">全部</option></select>
+          </label>
+        </div>
+      </section>
+
+      <div class="task-list-heading">
+        <span>任务</span>
+        <span id="task-result-count" class="muted">0</span>
+      </div>
+      <nav id="task-list" class="task-list" aria-label="运行内任务"></nav>
+    </aside>
+
+    <section class="workspace" id="workspace">
+      <div class="empty-state" id="empty-state">
+        <div class="empty-mark" aria-hidden="true">↳</div>
+        <h2>选择一个任务</h2>
+        <p>查看总任务、初始数据状态，以及每一步 Actor、环境、Memory 和 Jev 的输入与反馈。</p>
+      </div>
+      <div id="task-view" hidden></div>
+    </section>
+  </main>
+
+  <dialog id="api-dialog" class="api-dialog">
+    <div class="dialog-head">
+      <div>
+        <p class="eyebrow">PRIVATE DIAGNOSTIC</p>
+        <h2 id="api-dialog-title">API 调用</h2>
+      </div>
+      <button class="icon-button" id="api-dialog-close" type="button" aria-label="关闭">×</button>
+    </div>
+    <div id="api-dialog-body" class="dialog-body"></div>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js" defer></script>
+</body>
+</html>

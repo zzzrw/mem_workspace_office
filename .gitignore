@@ -1,0 +1,23 @@
+.env
+.env.*
+!.env.example
+.venv/
+.venv-*/
+configs/*.local.json
+configs/local.json
+requirements.lock.tmp
+__pycache__/
+.pytest_cache/
+*.py[cod]
+runs/
+upstream/
+*.egg-info/
+.venv-office/
+
+# Local benchmark caches, credentials, and runtime artifacts.
+.agents/
+.aws/
+.codex/
+runtime/
+*.orig
+*.rej

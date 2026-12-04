@@ -1,0 +1,20 @@
+{
+  "benchmark": "workbench",
+  "benchmark_root": "/home/zat/mem_workspace/upstream/WorkBench",
+  "tasks_path": "data/processed/tasks_and_outcomes/email_tasks_and_outcomes.csv",
+  "task_ids": [],
+  "clients": "api",
+  "tool_selection": "all",
+  "max_api_calls": 60,
+  "output_root": "/home/zat/mem_workspace/runs",
+  "run": {"method": "full", "max_steps": 20, "max_request_body_chars": 100000},
+  "actor": {
+    "base_url": "https://api.deepseek.com/beta",
+    "model": "deepseek-chat",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "api_format": "deepseek_strict_tools",
+    "api_path": "chat/completions",
+    "max_retries": 0,
+    "max_output_tokens": 8192
+  }
+}

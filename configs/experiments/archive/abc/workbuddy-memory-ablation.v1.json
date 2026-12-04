@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "experiment_id": "workbuddy-memory-ablation-v1",
+  "status": "preflight_only",
+  "suite_counts": {"code": 80, "office": 50, "sec": 60, "web": 70},
+  "conditions": {
+    "A": {"h": true, "g": true, "trigger": "jev_dynamic"},
+    "B": {"h": true, "g": false, "trigger": "jev_dynamic"},
+    "C": {"h": true, "g": true, "trigger": "fixed_step"}
+  },
+  "fixed_step": {
+    "k": 5,
+    "unit": "completed_tool_call_result_turns",
+    "boundary": "positive multiples of five, per Trial, from the first completed turn",
+    "source": "pre-existing workbench-office-memory-ablation.v1.json declaration, selected before WorkBuddy evaluation"
+  },
+  "jev_retry": {"max_attempts": 3, "initial_backoff_seconds": 0.25},
+  "seed": 0,
+  "max_concurrent_trials": 4,
+  "task_selection": "all pinned official v1.0 task IDs, no sampling",
+  "strict_memory": "provider_enforced_json_schema_no_fallback",
+  "providers": {
+    "memory_base_url": "https://api.deepseek.com",
+    "memory_model": "deepseek-chat",
+    "jev_base_url": "https://api.site",
+    "jev_model": "jev-1.14.0",
+    "jev_api_format": "typesafe",
+    "jev_path": "v1/systemone"
+  },
+  "native_cbc_compaction": "disabled_in_run_private_config"
+}
