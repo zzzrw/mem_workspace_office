@@ -11,6 +11,7 @@ from mem_demo.benchmarks.workbuddy_office.strict_proxy import (
     ALLOWED_TOOLS,
     OFFICE_MAX_TOKENS,
     ToolArgumentsDecodeError,
+    _reached_three_identical_tool_turns,
     app,
     normalized_response,
     prepare_request,
@@ -25,6 +26,92 @@ def _post(path, **kwargs):
             return await client.post(path, **kwargs)
 
     return asyncio.run(request())
+
+
+def _verification_turn(index, result):
+    call_id = f"check-{index}"
+    return [
+        {"role": "assistant", "tool_calls": [{
+            "id": call_id, "type": "function", "function": {
+                "name": "Bash",
+                "arguments": json.dumps({
+                    "command": "wc -l output/result.csv", "description": f"Check {index}",
+                }, sort_keys=index % 2 == 0),
+            },
+        }]},
+        {"role": "tool", "tool_call_id": call_id, "content": result},
+    ]
+
+
+def test_finish_guidance_detects_only_a_new_streak_of_identical_results():
+    result = {"id": "report-1", "rows": 12}
+    messages = sum((_verification_turn(i, result) for i in range(1, 4)), [])
+    assert not _reached_three_identical_tool_turns(messages[:-2])
+    assert _reached_three_identical_tool_turns(messages)
+    assert not _reached_three_identical_tool_turns(messages + _verification_turn(4, result))
+    assert not _reached_three_identical_tool_turns(
+        messages[:-2] + _verification_turn(3, {"id": "report-2", "rows": 12}),
+    )
+    later_request = {"role": "user", "content": "Check the second report too."}
+    assert not _reached_three_identical_tool_turns(messages[:-2] + [later_request] + messages[-2:])
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_office_finish_guidance_uses_original_turns_after_projection(monkeypatch, enabled):
+    from types import SimpleNamespace
+
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    messages = [{"role": "system", "content": "Office task"}]
+    for index in range(1, 4):
+        messages.extend(_verification_turn(index, "unchanged rows: 12"))
+    forwarded_messages = [messages[0], *messages[-2:]]
+    captured = {}
+
+    def project(_token, original, **_kwargs):
+        return SimpleNamespace(
+            audit=SimpleNamespace(as_dict=lambda: {"sequence": 3}),
+            body={**original, "messages": forwarded_messages},
+        )
+
+    class FakeActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            return False
+
+        async def post(self, _url, *, json, **_kwargs):
+            captured["messages"] = json["messages"]
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "stop", "message": {"role": "assistant", "content": "Result saved."},
+            }]})
+
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "finish-test")
+    monkeypatch.setenv("WB_OFFICE_ACTOR_FINISH_GUIDANCE", str(int(enabled)))
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: SimpleNamespace(process=project))
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: FakeActor())
+    monkeypatch.setattr(strict_proxy, "append_trajectory_event", lambda event: captured.update(event=event))
+    tools = [{"type": "function", "function": {
+        "name": name, "parameters": {"type": "object", "properties": {},
+                                     "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    response = _post("/v1/chat/completions", headers={"Authorization": "Bearer finish-test"},
+                     json={"model": "office-strict", "messages": messages, "tools": tools})
+
+    assert response.status_code == 200
+    assert captured["event"]["original_messages"] == messages
+    assert messages[0]["content"] == "Office task"
+    if enabled:
+        assert captured["messages"][0]["content"].endswith(strict_proxy.OFFICE_FINISH_GUIDANCE)
+        assert captured["messages"][-1]["content"] == strict_proxy.OFFICE_REPEAT_NUDGE
+        assert captured["messages"][1:-1] == forwarded_messages[1:]
+        assert captured["event"]["repeated_tool_turn_nudge"] is True
+    else:
+        assert captured["messages"] == forwarded_messages
+        assert "repeated_tool_turn_nudge" not in captured["event"]
 
 
 def test_optional_fields_become_required_nullable_and_nested_objects_stay_closed():
@@ -294,3 +381,285 @@ def test_transient_actor_retry_reuses_one_memory_projection(monkeypatch, tmp_pat
     assert response.status_code == 200
     assert calls == ["memory", "actor", "actor", "actor"]
     assert json.loads(trajectory.read_text())["duplicate"] is duplicate
+
+
+def test_proxy_writes_tools_schema_once_and_logs_finish_reason_and_hash(tmp_path, monkeypatch):
+    import hashlib
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    run_root = tmp_path / "trial-run"
+    run_root.mkdir()
+    audit_path = run_root / "strict-audit.jsonl"
+    trajectory_path = run_root / "trial-trajectory.jsonl"
+    monkeypatch.setenv("WB_OFFICE_RUN_ROOT", str(run_root))
+    monkeypatch.setenv("WB_OFFICE_STRICT_AUDIT", str(audit_path))
+    monkeypatch.setenv("WB_OFFICE_TRAJECTORY_LOG", str(trajectory_path))
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "schema-route")
+    monkeypatch.setenv("WB_OFFICE_ROUTE", "office-strict")
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("WB_OFFICE_TASK_ID", "task-schema")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: None)
+
+    responses = [
+        {
+            "choices": [{
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "Read", "arguments": "{}"},
+                    }],
+                },
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+        },
+        {
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {"role": "assistant", "content": "All done."},
+            }],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 6},
+        },
+    ]
+
+    actor_posts = 0
+
+    class SequenceActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, _url, *, json, headers):
+            nonlocal actor_posts
+            actor_posts += 1
+            return httpx.Response(200, json=responses.pop(0))
+
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: SequenceActor())
+    tools = [{"type": "function", "function": {
+        "name": name,
+        "description": f"Tool {name}",
+        "parameters": {"type": "object", "properties": {},
+                       "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    headers = {"Authorization": "Bearer schema-route"}
+    body = {"model": "office-strict", "tools": tools, "messages": [{"role": "user", "content": "start"}]}
+
+    first = _post("/v1/chat/completions", json=body, headers=headers)
+    assert first.status_code == 200
+    assert actor_posts == 1
+
+    schema_path = run_root / "tools-schema.json"
+    assert schema_path.is_file()
+    assert not list(run_root.glob(".tools-schema.*.tmp"))
+    schema_bytes_before = schema_path.read_bytes()
+    schema_stat_before = schema_path.stat()
+    schema_doc = json.loads(schema_bytes_before.decode("utf-8"))
+    assert set(schema_doc) == {"tools_schema_hash", "tools"}
+    expected_hash = hashlib.sha256(
+        json.dumps(schema_doc["tools"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    assert schema_doc["tools_schema_hash"] == expected_hash
+    assert len(schema_doc["tools"]) == len(ALLOWED_TOOLS)
+    assert all(tool["function"]["strict"] is True for tool in schema_doc["tools"])
+
+    # Second request with identical schema succeeds without rewriting tools-schema.json.
+    def _fail_replace(*_args, **_kwargs):
+        raise AssertionError("tools-schema.json must not be overwritten on matching subsequent requests")
+
+    monkeypatch.setattr(strict_proxy.os, "replace", _fail_replace)
+    second = _post("/v1/chat/completions", json=body, headers=headers)
+    assert second.status_code == 200
+    assert actor_posts == 2
+    assert schema_path.read_bytes() == schema_bytes_before
+    assert schema_path.stat().st_ino == schema_stat_before.st_ino
+    assert schema_path.stat().st_mtime_ns == schema_stat_before.st_mtime_ns
+
+    audit_rows = [json.loads(line) for line in audit_path.read_text(encoding="utf-8").splitlines()]
+    assert [row["finish_reason"] for row in audit_rows] == ["tool_calls", "stop"]
+
+    traj_rows = [json.loads(line) for line in trajectory_path.read_text(encoding="utf-8").splitlines()]
+    assert len(traj_rows) == 2
+    assert [row["finish_reason"] for row in traj_rows] == ["tool_calls", "stop"]
+    assert [row["tools_schema_hash"] for row in traj_rows] == [expected_hash, expected_hash]
+
+    # Third request with drifted tool schema is rejected & audited before forwarding upstream.
+    drifted_tools = [
+        {
+            **tool,
+            "function": {
+                **tool["function"],
+                "description": (
+                    "Drifted description" if tool["function"]["name"] == "Read"
+                    else tool["function"]["description"]
+                ),
+            },
+        }
+        for tool in tools
+    ]
+    drifted = _post(
+        "/v1/chat/completions",
+        json={**body, "tools": drifted_tools},
+        headers=headers,
+    )
+    assert drifted.status_code == 400
+    assert actor_posts == 2
+    assert schema_path.read_bytes() == schema_bytes_before
+    drift_audit = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert drift_audit["status"] == "tools_schema_error"
+    assert drift_audit["error_type"] == "ToolsSchemaError"
+    assert drift_audit["reason"] == "schema_mismatch"
+    assert drift_audit["expected_tools_schema_hash"] == expected_hash
+    assert drift_audit["actual_tools_schema_hash"] != expected_hash
+
+    # Corrupt existing tools-schema.json (invalid UTF-8, invalid JSON, or tampered hash) is rejected & audited before upstream.
+    for corrupt_bytes in (
+        b"\xff\xfe\x00invalid-utf8",
+        b"{not-valid-json",
+        json.dumps({"tools_schema_hash": expected_hash, "tools": []}).encode("utf-8"),
+    ):
+        schema_path.write_bytes(corrupt_bytes)
+        corrupt_resp = _post("/v1/chat/completions", json=body, headers=headers)
+        assert corrupt_resp.status_code == 500
+        assert actor_posts == 2
+        corrupt_audit = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+        assert corrupt_audit["status"] == "tools_schema_error"
+        assert corrupt_audit["reason"] == "corrupt_schema_file"
+        assert corrupt_audit["expected_tools_schema_hash"] == expected_hash
+        assert corrupt_audit["actual_tools_schema_hash"] == expected_hash
+
+    # Replacing tools-schema.json mid-trial with a different valid schema is also rejected via the in-memory pin.
+    drifted_prepared = prepare_request({**body, "tools": drifted_tools}, "office-strict")["tools"]
+    drifted_hash = strict_proxy._tools_schema_hash(drifted_prepared)
+    schema_path.write_text(
+        json.dumps({"tools_schema_hash": drifted_hash, "tools": drifted_prepared}),
+        encoding="utf-8",
+    )
+    replaced_resp = _post("/v1/chat/completions", json={**body, "tools": drifted_tools}, headers=headers)
+    assert replaced_resp.status_code == 500
+    assert actor_posts == 2
+    replaced_audit = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert replaced_audit["status"] == "tools_schema_error"
+    assert replaced_audit["reason"] == "corrupt_schema_file"
+    assert replaced_audit["expected_tools_schema_hash"] == expected_hash
+    assert replaced_audit["actual_tools_schema_hash"] == drifted_hash
+
+    # Deleting tools-schema.json mid-trial must fail closed instead of silently writing a new schema.
+    schema_path.unlink()
+    deleted_resp = _post("/v1/chat/completions", json={**body, "tools": drifted_tools}, headers=headers)
+    assert deleted_resp.status_code == 500
+    assert actor_posts == 2
+    assert not schema_path.exists()
+    deleted_audit = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert deleted_audit["status"] == "tools_schema_error"
+    assert deleted_audit["reason"] == "corrupt_schema_file"
+    assert deleted_audit["expected_tools_schema_hash"] == expected_hash
+    assert deleted_audit["actual_tools_schema_hash"] == drifted_hash
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_proxy_handles_null_tool_calls_on_clean_stop(tmp_path, monkeypatch, stream):
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    audit_path = tmp_path / "strict-audit.jsonl"
+    trajectory_path = tmp_path / "trial-trajectory.jsonl"
+    monkeypatch.delenv("WB_OFFICE_RUN_ROOT", raising=False)
+    monkeypatch.setenv("WB_OFFICE_STRICT_AUDIT", str(audit_path))
+    monkeypatch.setenv("WB_OFFICE_TRAJECTORY_LOG", str(trajectory_path))
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "null-tc-route")
+    monkeypatch.setenv("WB_OFFICE_ROUTE", "office-strict")
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: None)
+
+    class NullToolCallsActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, _url, *, json, headers):
+            return httpx.Response(200, json={
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 123,
+                "model": "deepseek-chat",
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": "Done.", "tool_calls": None},
+                }],
+            })
+
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: NullToolCallsActor())
+    tools = [{"type": "function", "function": {
+        "name": name,
+        "parameters": {"type": "object", "properties": {},
+                       "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    resp = _post(
+        "/v1/chat/completions",
+        json={
+            "model": "office-strict",
+            "tools": tools,
+            "messages": [{"role": "user", "content": "finish"}],
+            "stream": stream,
+        },
+        headers={"Authorization": "Bearer null-tc-route"},
+    )
+    assert resp.status_code == 200
+    audit_row = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert audit_row["status"] == "ok"
+    assert audit_row["finish_reason"] == "stop"
+    assert audit_row["returned_tool_names"] == []
+    traj_row = json.loads(trajectory_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert traj_row["finish_reason"] == "stop"
+    assert traj_row["assistant_message"]["tool_calls"] is None
+    if stream:
+        assert "data: [DONE]" in resp.text
+
+
+def test_proxy_logs_tools_schema_hash_without_run_root(tmp_path, monkeypatch):
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    trajectory_path = tmp_path / "trial-trajectory.jsonl"
+    monkeypatch.delenv("WB_OFFICE_RUN_ROOT", raising=False)
+    monkeypatch.setenv("WB_OFFICE_TRAJECTORY_LOG", str(trajectory_path))
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "no-root-route")
+    monkeypatch.setenv("WB_OFFICE_ROUTE", "office-strict")
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: None)
+
+    class SingleActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, _url, *, json, headers):
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"},
+            }]})
+
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: SingleActor())
+    tools = [{"type": "function", "function": {
+        "name": name,
+        "parameters": {"type": "object", "properties": {},
+                       "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    resp = _post(
+        "/v1/chat/completions",
+        json={"model": "office-strict", "tools": tools, "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": "Bearer no-root-route"},
+    )
+    assert resp.status_code == 200
+    row = json.loads(trajectory_path.read_text(encoding="utf-8").splitlines()[0])
+    assert row["finish_reason"] == "stop"
+    assert isinstance(row["tools_schema_hash"], str) and len(row["tools_schema_hash"]) == 64

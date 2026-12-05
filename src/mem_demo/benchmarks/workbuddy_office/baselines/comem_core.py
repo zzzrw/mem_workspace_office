@@ -1,9 +1,8 @@
 """CoMem-style (synchronous) memory baseline adapter for WorkBuddy Office.
 
-Uses the verbatim CoMem ``compressor_prompt_v5`` prompt from
-``upstream/CoMem`` (commit b8acd6d549299ce1e1ad75642e76e0cf69428f19) over an
-OpenAI-compatible chat-completions endpoint (DeepSeek official API or a local
-vLLM server).
+The default is CoMem's ``compressor_prompt_v5`` from upstream commit
+``b8acd6d549299ce1e1ad75642e76e0cf69428f19``. The Office task-state prompt is
+also available over the same OpenAI-compatible chat-completions endpoint.
 
 Note on reporting discipline: because ``SessionMemoryMiddleware.process()``
 invokes ``observe()`` synchronously on the request path, this adapter reports
@@ -16,6 +15,7 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
+import re
 import time
 from typing import Any
 
@@ -31,6 +31,21 @@ from mem_demo.benchmarks.workbuddy_office.trajectory_log import append_trajector
 
 
 COMEM_DEFAULT_MAX_OUTPUT_TOKENS = 8192
+COMEM_DEFAULT_PROMPT_VERSION = "comem-compressor-prompt-v5"
+COMEM_REPETITION_DETECTION = {"min_pattern_size": 1, "max_pattern_size": 64, "min_count": 8}
+_INCOMPLETE_SUMMARY_REASONS = {
+    "length": "output_truncated",
+    "repetition": "output_repetition",
+    "abort": "output_aborted",
+}
+COMEM_REJECTION_KEYS = (
+    "length",
+    "repetition",
+    "abort",
+    "missing_finish_reason",
+    "unknown_finish_reason",
+    "unchanged_summary",
+)
 
 
 COMEM_PROMPT_V5 = (
@@ -46,6 +61,79 @@ COMEM_PROMPT_V5 = (
     "recommendations for future actions—only summarize what has already occurred."
 )
 
+OFFICE_TASK_STATE_PROMPT = (
+    "Write a concise factual handoff so the next agent can resume the task without repeating work.\n\n"
+    "Put the newest completed actions and observed results first. If a previous summary is "
+    "included, use it as a source of older facts and keep only the older facts still needed. "
+    "Regenerate the handoff from those facts.\n"
+    "Use at most ten short bullets under Progress, Artifacts, Open discrepancies, and Active "
+    "constraints. Omit an empty section. Stop once those sections are complete.\n"
+    "Preserve the exact paths, errors, and key counts or totals needed for the next action. "
+    "For tables, CSV, JSONL, ledgers, and tool logs, describe the result and where to verify it. "
+    "Do not reproduce rows, logs, code, or lists of synthetic values. Include only a row "
+    "identifier that pinpoints a consequential discrepancy.\n"
+    "State each fact once. Say whether an artifact was created, inspected, or validated only "
+    "if the tool evidence supports that status. Describe unresolved issues without proposing "
+    "future steps. Return only the handoff.\n\n"
+    "History to summarize:\n{conversation}\n\n"
+    "Write the compact handoff. Start with the newest observed progress, and include each fact once."
+)
+
+OFFICE_TASK_STATE_V2_PROMPT = (
+    "Write a concise factual handoff so the next agent can resume or finish the task without repeating work.\n\n"
+    "Put the newest completed actions and observed results first. If a previous summary is "
+    "included, use it as a source of older facts and keep only the older facts still needed. "
+    "Regenerate the handoff from those facts.\n"
+    "Use exactly these five sections in order: Progress, Artifacts, Verified checks, "
+    "Open discrepancies, and Active constraints. Use short factual bullets (at most 12 bullets "
+    "total across all sections); write `- None.` if a section has no items. Stop immediately "
+    "once Active constraints is complete.\n"
+    "In Verified checks, record concrete completed validations, their observed outcomes (counts, "
+    "totals, pass/fail checks, exact file paths), and the evidence supporting them so passing "
+    "checks are not repeated. Say whether an artifact was created, inspected, or validated only "
+    "when the tool evidence directly supports that status.\n"
+    "Preserve exact file paths, errors, and key counts or totals needed to resume or conclude. "
+    "For spreadsheets, tables, CSV, JSONL, ledgers, and tool logs, summarize schema, counts, "
+    "and verification status with the file path; never dump raw table rows, tuples, logs, code, "
+    "or long value lists. Include a row or record identifier only when pinpointing a specific "
+    "consequential discrepancy.\n"
+    "State each fact once. Describe unresolved issues objectively without proposing, suggesting, "
+    "or recommending future steps. Return only the handoff.\n\n"
+    "History to summarize:\n{conversation}\n\n"
+    "Write the compact five-section handoff (Progress, Artifacts, Verified checks, "
+    "Open discrepancies, Active constraints). Start with the newest observed progress, "
+    "include each fact once, and stop when done."
+)
+
+COMEM_PROMPTS = {
+    COMEM_DEFAULT_PROMPT_VERSION: COMEM_PROMPT_V5,
+    "office-task-state": OFFICE_TASK_STATE_PROMPT,
+    "office-task-state-v2": OFFICE_TASK_STATE_V2_PROMPT,
+}
+
+
+_TAIL_LEAK_RE = re.compile(
+    r"(?:\n+(?:assistant|user)\s*\n+)?(?:\n*```[ \t]*)+$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_summary_tail(text: str) -> str:
+    """Strip trailing empty code-fence / leaked role-tag artifacts from a summary."""
+    cleaned = text.strip()
+    if not cleaned:
+        return cleaned
+    if re.search(r"\n(?:assistant|user)\s*\n```", cleaned, re.IGNORECASE) or cleaned.endswith("```\n```"):
+        stripped = _TAIL_LEAK_RE.sub("", cleaned).strip()
+        if stripped:
+            cleaned = stripped
+    while cleaned.endswith("\n```") and cleaned.count("```") % 2 == 1:
+        stripped = cleaned[:-4].strip()
+        if not stripped:
+            break
+        cleaned = stripped
+    return cleaned
+
 
 class OpenAICompatibleSummarizer:
     """OpenAI-compatible summarizer for CoMem (works with DeepSeek API or vLLM)."""
@@ -56,27 +144,55 @@ class OpenAICompatibleSummarizer:
         model: str,
         *,
         max_output_tokens: int = COMEM_DEFAULT_MAX_OUTPUT_TOKENS,
+        prompt_version: str = COMEM_DEFAULT_PROMPT_VERSION,
+        repetition_detection: bool = False,
+        disable_thinking: bool = False,
         temperature: float = 0.0,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        presence_penalty: float | None = None,
+        repetition_penalty: float | None = None,
         api_path: str = "v1/chat/completions",
     ) -> None:
         if not isinstance(model, str) or not model.strip():
             raise ValueError("CoMem summarizer model must be a non-empty string")
         if type(max_output_tokens) is not int or max_output_tokens <= 0:
             raise ValueError("max_output_tokens must be a positive integer")
+        if prompt_version not in COMEM_PROMPTS:
+            raise ValueError(f"Unknown CoMem prompt version: {prompt_version}")
         self.http = http
         self.model = model
         self.max_output_tokens = max_output_tokens
+        self.prompt_version = prompt_version
+        self.repetition_detection = repetition_detection
+        self.disable_thinking = bool(disable_thinking)
         self.temperature = float(temperature)
+        self.top_p = None if top_p is None else float(top_p)
+        self.top_k = None if top_k is None else int(top_k)
+        self.presence_penalty = None if presence_penalty is None else float(presence_penalty)
+        self.repetition_penalty = None if repetition_penalty is None else float(repetition_penalty)
         self.api_path = api_path
 
     def summarize(self, conversation: str) -> dict[str, Any]:
-        prompt = COMEM_PROMPT_V5.format(conversation=conversation)
+        prompt = COMEM_PROMPTS[self.prompt_version].format(conversation=conversation)
         body: dict[str, Any] = {
             "model": self.model,
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": self.max_output_tokens,
             "temperature": self.temperature,
         }
+        if self.top_p is not None:
+            body["top_p"] = self.top_p
+        if self.top_k is not None:
+            body["top_k"] = self.top_k
+        if self.presence_penalty is not None:
+            body["presence_penalty"] = self.presence_penalty
+        if self.repetition_penalty is not None:
+            body["repetition_penalty"] = self.repetition_penalty
+        if self.repetition_detection:
+            body["repetition_detection"] = dict(COMEM_REPETITION_DETECTION)
+        if self.disable_thinking:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         started = time.monotonic()
         response = self.http.post(self.api_path, body)
         latency_ms = int((time.monotonic() - started) * 1000)
@@ -86,16 +202,21 @@ class OpenAICompatibleSummarizer:
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise RuntimeError("CoMem summarizer returned invalid message payload")
+        finish_reason = choices[0].get("finish_reason")
+        if finish_reason is not None and not isinstance(finish_reason, str):
+            raise RuntimeError("CoMem summarizer returned an invalid finish reason")
         content = message.get("content")
         if not isinstance(content, str) or not content.strip():
-            raise RuntimeError("CoMem summarizer returned empty summary content")
+            if finish_reason == "stop":
+                raise RuntimeError("CoMem summarizer returned empty summary content")
+            content = ""
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         return {
-            "summary": content.strip(),
+            "summary": _sanitize_summary_tail(content),
             "latency_ms": latency_ms,
             "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
             "completion_tokens": int(usage.get("completion_tokens", 0) or 0),
-            "finish_reason": choices[0].get("finish_reason"),
+            "finish_reason": finish_reason,
         }
 
 
@@ -149,6 +270,7 @@ class OfficeCoMemCore:
         step_k: int = 4,
         max_input_chars: int = 260_000,
         per_result_char_cap: int = 32_000,
+        include_covered_steps: bool = False,
     ) -> None:
         if type(step_k) is not int or step_k < 1:
             raise ValueError("CoMem step_k must be a positive integer")
@@ -156,9 +278,13 @@ class OfficeCoMemCore:
             raise ValueError("CoMem max_input_chars must be >= 1000")
         self.task = task
         self.summarizer = summarizer
+        self.prompt_version = getattr(summarizer, "prompt_version", COMEM_DEFAULT_PROMPT_VERSION)
+        self.repetition_detection = getattr(summarizer, "repetition_detection", False)
+        self.disable_thinking = bool(getattr(summarizer, "disable_thinking", False))
         self.step_k = step_k
         self.max_input_chars = max_input_chars
         self.per_result_char_cap = per_result_char_cap
+        self.include_covered_steps = bool(include_covered_steps)
 
         self.transitions: list[dict[str, Any]] = []
         self.turn_hashes: list[str] = []
@@ -168,6 +294,7 @@ class OfficeCoMemCore:
         self.covered_turns: int = 0
         self.compression_count: int = 0
         self.rejected_summary_count: int = 0
+        self.rejection_counts: dict[str, int] = {key: 0 for key in COMEM_REJECTION_KEYS}
         self.memory_prompt_tokens: int = 0
         self.memory_completion_tokens: int = 0
         self.max_memory_prompt_tokens: int = 0
@@ -177,10 +304,15 @@ class OfficeCoMemCore:
         self.fallback_modes: list[str] = []
         self.memory_failures: list[dict[str, Any]] = []
 
+    def _format_summary_block(self, summary: str, covered_turns: int) -> str:
+        if self.include_covered_steps and covered_turns > 0:
+            return f'<summary covered_steps="1..{covered_turns}">\n{summary}\n</summary>'
+        return f"<summary>\n{summary}\n</summary>"
+
     def _render_context(self) -> str:
         if not self.summary:
             return ""
-        return f"<summary>\n{self.summary}\n</summary>"
+        return self._format_summary_block(self.summary, self.covered_turns)
 
     def _serialize_conversation(self, prefix: list[dict[str, Any]], target_cover: int,
                                 *, start_index: int = 0,
@@ -315,6 +447,7 @@ class OfficeCoMemCore:
         checkpoint = (
             self.pending_hashes.copy(), self.summary, self.covered_turns,
             self.compression_count, self.rejected_summary_count,
+            self.rejection_counts.copy(),
             self.memory_prompt_tokens, self.memory_completion_tokens,
             self.max_memory_prompt_tokens, self.memory_latency_ms_total,
             self.fallback_count, len(self.fallback_modes), self.input_truncation_count,
@@ -351,20 +484,32 @@ class OfficeCoMemCore:
                     if checkpoint is not None:
                         (
                             self.pending_hashes, self.summary, self.covered_turns,
-                            self.compression_count, self.rejected_summary_count, self.memory_prompt_tokens,
-                            self.memory_completion_tokens, self.max_memory_prompt_tokens,
-                            self.memory_latency_ms_total, self.fallback_count, fallback_mode_count,
+                            self.compression_count, self.rejected_summary_count,
+                            self.rejection_counts,
+                            self.memory_prompt_tokens, self.memory_completion_tokens,
+                            self.max_memory_prompt_tokens, self.memory_latency_ms_total,
+                            self.fallback_count, fallback_mode_count,
                             self.input_truncation_count, self._projection_states,
                         ) = checkpoint
                         del self.fallback_modes[fallback_mode_count:]
                     else:
                         self.pending_hashes = candidate[:confirmed]
                     raise
-                rejection_reason = None
-                if finish_reason == "length":
-                    rejection_reason = "output_truncated"
+                rejection_reason: str | None = None
+                rejection_bucket: str | None = None
+                if finish_reason is None:
+                    rejection_reason = "missing_finish_reason"
+                    rejection_bucket = "missing_finish_reason"
+                elif finish_reason != "stop":
+                    if finish_reason in _INCOMPLETE_SUMMARY_REASONS:
+                        rejection_reason = _INCOMPLETE_SUMMARY_REASONS[finish_reason]
+                        rejection_bucket = finish_reason
+                    else:
+                        rejection_reason = "unknown_finish_reason"
+                        rejection_bucket = "unknown_finish_reason"
                 elif summary == self.summary:
                     rejection_reason = "unchanged_summary"
+                    rejection_bucket = "unchanged_summary"
                 if rejection_reason is None:
                     self.summary = summary
                     self.covered_turns = target_cover
@@ -376,6 +521,8 @@ class OfficeCoMemCore:
                 else:
                     # Retain all raw turns since the last accepted summary.
                     self.rejected_summary_count += 1
+                    assert rejection_bucket is not None
+                    self.rejection_counts[rejection_bucket] += 1
                 self.memory_prompt_tokens += p_tok
                 self.memory_completion_tokens += c_tok
                 self.max_memory_prompt_tokens = max(self.max_memory_prompt_tokens, p_tok)
@@ -389,7 +536,10 @@ class OfficeCoMemCore:
                     "step": len(self.transitions),
                     "covered_turns": self.covered_turns,
                     "target_covered_turns": target_cover,
-                    "prompt_version": "comem-compressor-prompt-v5",
+                    "prompt_version": self.prompt_version,
+                    "repetition_detection": self.repetition_detection,
+                    "disable_thinking": self.disable_thinking,
+                    "include_covered_steps": self.include_covered_steps,
                     "model": getattr(self.summarizer, "model", None),
                     "fallback_mode": fallback_mode,
                     "conversation_input": conversation,
@@ -448,7 +598,10 @@ class OfficeCoMemCore:
             msg for idx, msg in enumerate(messages[first_turn_start:], start=first_turn_start)
             if idx not in removed
         ]
-        summary_msg = {"role": "user", "content": f"<summary>\n{summary}\n</summary>"}
+        summary_msg = {
+            "role": "user",
+            "content": self._format_summary_block(summary, covered_turns),
+        }
         projected["messages"] = static_prefix + [summary_msg] + tail
         return projected
 
@@ -457,12 +610,21 @@ class OfficeCoMemCore:
             "baseline": "comem",
             "execution_mode": "synchronous",
             "projection_policy": "comem_append_only_static_system",
-            "prompt_version": "comem-compressor-prompt-v5",
+            "prompt_version": self.prompt_version,
+            "repetition_detection": self.repetition_detection,
+            "disable_thinking": self.disable_thinking,
+            "include_covered_steps": self.include_covered_steps,
+            "temperature": getattr(self.summarizer, "temperature", None),
+            "top_p": getattr(self.summarizer, "top_p", None),
+            "top_k": getattr(self.summarizer, "top_k", None),
+            "presence_penalty": getattr(self.summarizer, "presence_penalty", None),
+            "repetition_penalty": getattr(self.summarizer, "repetition_penalty", None),
             "memory_model": getattr(self.summarizer, "model", None),
             "step_k": self.step_k,
             "completed_steps": len(self.transitions),
             "compression_count": self.compression_count,
             "rejected_summary_count": self.rejected_summary_count,
+            "rejection_counts": dict(self.rejection_counts),
             "max_output_tokens": getattr(self.summarizer, "max_output_tokens", None),
             "covered_turns": self.covered_turns,
             "summary_chars": len(self.summary),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -21,6 +22,7 @@ from mem_demo.session_middleware import (
     SessionMiddlewareError,
     StrictJsonMemoryCore,
     TrialIdentity,
+    completed_tool_turns,
 )
 from mem_demo.benchmarks.workbuddy_office.hg_core import OfficeHGCore
 from mem_demo.benchmarks.workbuddy_office.trajectory_log import append_trajectory_event
@@ -35,6 +37,17 @@ ALLOWED_SCHEMA_KEYS = frozenset({
     "exclusiveMinimum", "exclusiveMaximum", "minLength", "maxLength",
     "pattern", "minItems", "maxItems",
 })
+OFFICE_FINISH_GUIDANCE = (
+    "Before another verification step, check the requested deliverables and the validation "
+    "results already in this conversation. When the deliverables exist and the required checks "
+    "have passed, give the final response. If a requirement remains unresolved, address that "
+    "specific issue. Report completion only when the tool evidence supports it."
+)
+OFFICE_REPEAT_NUDGE = (
+    "Office runtime observation: the last three tool turns used the same arguments and "
+    "returned the same results. Use the existing evidence to decide whether to finish. "
+    "If work remains, choose a different action that addresses the unresolved requirement."
+)
 
 
 class ToolArgumentsDecodeError(ValueError):
@@ -129,6 +142,60 @@ def strip_null_placeholders(value: Any) -> Any:
     return value
 
 
+def _tool_turn_signature(messages: list[dict[str, Any]]) -> list[dict[str, Any]] | None:
+    observations = {message["tool_call_id"]: message.get("content") for message in messages[1:]}
+    signature = []
+    for call in messages[0]["tool_calls"]:
+        function = call.get("function")
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            return None
+        try:
+            arguments = json.loads(function.get("arguments"))
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(arguments, dict):
+            return None
+        if function["name"] == "Bash":
+            arguments.pop("description", None)
+        signature.append({
+            "name": function["name"],
+            "arguments": strip_null_placeholders(arguments),
+            "observation": observations[call["id"]],
+        })
+    return signature
+
+
+def _reached_three_identical_tool_turns(messages: list[dict[str, Any]]) -> bool:
+    spans = completed_tool_turns(messages)[-4:]
+    if len(spans) < 3 or spans[-1][1] != len(messages):
+        return False
+    recent = spans[-3:]
+    if any(left[1] != right[0] for left, right in zip(recent, recent[1:])):
+        return False
+    signatures = [_tool_turn_signature(messages[start:end]) for start, end in recent]
+    first, second, third = signatures
+    if first is None or first != second or second != third:
+        return False
+    if len(spans) == 4 and spans[0][1] == recent[0][0]:
+        start, end = spans[0]
+        return _tool_turn_signature(messages[start:end]) != first
+    return True
+
+
+def _add_office_finish_guidance(
+    upstream_messages: list[dict[str, Any]], original_messages: list[dict[str, Any]],
+) -> bool:
+    first = upstream_messages[0]
+    if first.get("role") == "system" and isinstance(first.get("content"), str):
+        first["content"] += "\n\n" + OFFICE_FINISH_GUIDANCE
+    else:
+        upstream_messages.insert(0, {"role": "system", "content": OFFICE_FINISH_GUIDANCE})
+    repeated = _reached_three_identical_tool_turns(original_messages)
+    if repeated:
+        upstream_messages.append({"role": "user", "content": OFFICE_REPEAT_NUDGE})
+    return repeated
+
+
 def normalized_response(payload: dict[str, Any], *, allowed_tools: frozenset[str] = ALLOWED_TOOLS) -> dict[str, Any]:
     choices = payload.get("choices")
     if not isinstance(choices, list) or len(choices) != 1:
@@ -164,6 +231,109 @@ app = FastAPI()
 _MEMORY_LOCK = threading.Lock()
 _MEMORY_MIDDLEWARE: SessionMemoryMiddleware | None = None
 _AUDIT_LOCK = threading.Lock()
+_TOOLS_SCHEMA_LOCK = threading.Lock()
+_TOOLS_SCHEMA_PINS: dict[str, str] = {}
+
+
+class ToolsSchemaError(ValueError):
+    """Safe metadata for tools-schema.json corruption or mid-trial schema drift."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: str,
+        expected_hash: str | None = None,
+        actual_hash: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.audit_metadata: dict[str, Any] = {
+            "reason": reason,
+            "expected_tools_schema_hash": expected_hash,
+            "actual_tools_schema_hash": actual_hash,
+        }
+
+
+def _tools_schema_hash(tools: list[dict[str, Any]]) -> str:
+    canonical = json.dumps(tools, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _write_tools_schema_once(tools: list[dict[str, Any]]) -> str:
+    """Compute canonical SHA-256 of strict tools; write once or verify against stored schema."""
+    schema_hash = _tools_schema_hash(tools)
+    run_root = os.environ.get("WB_OFFICE_RUN_ROOT")
+    if not run_root:
+        return schema_hash
+    target = Path(run_root) / "tools-schema.json"
+    pin_key = str(target.resolve())
+    with _TOOLS_SCHEMA_LOCK:
+        pinned_hash = _TOOLS_SCHEMA_PINS.get(pin_key)
+        if target.exists():
+            stored_hash: str | None = None
+            try:
+                doc = json.loads(target.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                raise ToolsSchemaError(
+                    "existing tools-schema.json is unreadable or corrupt",
+                    reason="corrupt_schema_file",
+                    expected_hash=pinned_hash,
+                    actual_hash=schema_hash,
+                ) from None
+            if (
+                not isinstance(doc, dict)
+                or not isinstance(doc.get("tools_schema_hash"), str)
+                or not doc["tools_schema_hash"]
+                or not isinstance(doc.get("tools"), list)
+                or _tools_schema_hash(doc["tools"]) != doc["tools_schema_hash"]
+            ):
+                if isinstance(doc, dict) and isinstance(doc.get("tools_schema_hash"), str):
+                    stored_hash = doc["tools_schema_hash"]
+                raise ToolsSchemaError(
+                    "existing tools-schema.json failed integrity verification",
+                    reason="corrupt_schema_file",
+                    expected_hash=pinned_hash or stored_hash,
+                    actual_hash=schema_hash,
+                )
+            stored_hash = doc["tools_schema_hash"]
+            if pinned_hash is not None and stored_hash != pinned_hash:
+                raise ToolsSchemaError(
+                    "existing tools-schema.json was replaced mid-trial",
+                    reason="corrupt_schema_file",
+                    expected_hash=pinned_hash,
+                    actual_hash=schema_hash,
+                )
+            if stored_hash != schema_hash:
+                raise ToolsSchemaError(
+                    "strict tools schema drifted mid-trial",
+                    reason="schema_mismatch",
+                    expected_hash=stored_hash,
+                    actual_hash=schema_hash,
+                )
+            _TOOLS_SCHEMA_PINS[pin_key] = stored_hash
+            return schema_hash
+        if pinned_hash is not None:
+            raise ToolsSchemaError(
+                "pinned tools-schema.json was deleted mid-trial",
+                reason="corrupt_schema_file",
+                expected_hash=pinned_hash,
+                actual_hash=schema_hash,
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {"tools_schema_hash": schema_hash, "tools": tools},
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n"
+        tmp_path = target.parent / f".tools-schema.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(tmp_path, target)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+        _TOOLS_SCHEMA_PINS[pin_key] = schema_hash
+    return schema_hash
 
 
 def _hg_core(identity: TrialIdentity) -> OfficeHGCore:
@@ -221,6 +391,7 @@ def _comem_core(identity: TrialIdentity):
     from mem_demo.clients import JsonHttpClient
     from .baselines.comem_core import (
         COMEM_DEFAULT_MAX_OUTPUT_TOKENS,
+        COMEM_DEFAULT_PROMPT_VERSION,
         OfficeCoMemCore,
         OpenAICompatibleSummarizer,
     )
@@ -241,17 +412,38 @@ def _comem_core(identity: TrialIdentity):
                                  api_key=memory_key, timeout_seconds=timeout, max_retries=1,
                                  allow_insecure_http=is_loopback)
     max_tokens = int(os.environ.get("WB_OFFICE_COMEM_MAX_TOKENS", str(COMEM_DEFAULT_MAX_OUTPUT_TOKENS)))
+    prompt_version = os.environ.get("WB_OFFICE_COMEM_PROMPT_VERSION", COMEM_DEFAULT_PROMPT_VERSION)
+    repetition_detection = os.environ.get("WB_OFFICE_COMEM_REPETITION_DETECTION") == "1"
+    disable_thinking = os.environ.get("WB_OFFICE_COMEM_DISABLE_THINKING") == "1"
+    include_covered_steps = os.environ.get("WB_OFFICE_COMEM_INCLUDE_COVERED_STEPS") == "1"
+    temperature = float(os.environ.get("WB_OFFICE_COMEM_TEMPERATURE", "0.0"))
+    top_p_raw = os.environ.get("WB_OFFICE_COMEM_TOP_P")
+    top_k_raw = os.environ.get("WB_OFFICE_COMEM_TOP_K")
+    presence_penalty_raw = os.environ.get("WB_OFFICE_COMEM_PRESENCE_PENALTY")
+    repetition_penalty_raw = os.environ.get("WB_OFFICE_COMEM_REPETITION_PENALTY")
     step_k = int(os.environ.get("WB_OFFICE_COMEM_K", "4"))
     max_input_chars = int(os.environ.get("WB_OFFICE_COMEM_MAX_INPUT_CHARS", "260000"))
     per_result_char_cap = int(os.environ.get("WB_OFFICE_COMEM_PER_RESULT_CHAR_CAP", "32000"))
-    summarizer = OpenAICompatibleSummarizer(memory_http, memory_model,
-                                            max_output_tokens=max_tokens)
+    summarizer = OpenAICompatibleSummarizer(
+        memory_http,
+        memory_model,
+        max_output_tokens=max_tokens,
+        prompt_version=prompt_version,
+        repetition_detection=repetition_detection,
+        disable_thinking=disable_thinking,
+        temperature=temperature,
+        top_p=float(top_p_raw) if top_p_raw not in (None, "") else None,
+        top_k=int(top_k_raw) if top_k_raw not in (None, "") else None,
+        presence_penalty=float(presence_penalty_raw) if presence_penalty_raw not in (None, "") else None,
+        repetition_penalty=float(repetition_penalty_raw) if repetition_penalty_raw not in (None, "") else None,
+    )
     return OfficeCoMemCore(
         task=TaskSpec("workbuddy", "1.0", identity.task_id, instruction),
         summarizer=summarizer,
         step_k=step_k,
         max_input_chars=max_input_chars,
         per_result_char_cap=per_result_char_cap,
+        include_covered_steps=include_covered_steps,
     )
 
 
@@ -375,6 +567,7 @@ async def chat(request: Request):
     if not expected_token or not secrets.compare_digest(token, expected_token):
         return JSONResponse({"error": "invalid Office route"}, status_code=403)
     memory_audit: dict[str, Any] | None = None
+    finish_audit: dict[str, bool] = {}
     try:
         original = await request.json()
         forwarded = original
@@ -401,13 +594,30 @@ async def chat(request: Request):
                     memory_audit["memory"]["context_hash"] = None
             else:
                 forwarded = memory_result.body
-        upstream = prepare_request(forwarded, route, suite=os.environ.get("WB_BENCH_SUBSET", "office"))
+        suite = os.environ.get("WB_BENCH_SUBSET", "office")
+        upstream = prepare_request(forwarded, route, suite=suite)
+        if suite == "office" and os.environ.get("WB_OFFICE_ACTOR_FINISH_GUIDANCE") == "1":
+            repeated = _add_office_finish_guidance(upstream["messages"], original["messages"])
+            finish_audit = {"actor_finish_guidance": True, "repeated_tool_turn_nudge": repeated}
     except SessionMiddlewareError as exc:
         _audit({"status": "memory_error", "error_type": type(exc).__name__,
                 "error_detail": str(exc)})
         return JSONResponse({"error": "Office memory middleware rejected request"}, status_code=502)
     except (RuntimeError, ValueError, KeyError, TypeError, json.JSONDecodeError):
         return JSONResponse({"error": "strict Office request rejected"}, status_code=400)
+    try:
+        tools_schema_hash = _write_tools_schema_once(upstream.get("tools", []))
+    except ToolsSchemaError as exc:
+        _audit({
+            "status": "tools_schema_error",
+            "error_type": type(exc).__name__,
+            **exc.audit_metadata,
+        })
+        status_code = 400 if exc.audit_metadata.get("reason") == "schema_mismatch" else 500
+        return JSONResponse(
+            {"error": "strict tools schema verification failed"},
+            status_code=status_code,
+        )
     key = os.environ.get("DEEPSEEK_API_KEY")
     if not key:
         return JSONResponse({"error": "DeepSeek credential unavailable"}, status_code=503)
@@ -459,10 +669,12 @@ async def chat(request: Request):
                 return JSONResponse({"error": "strict upstream failed"}, status_code=502)
         await asyncio.sleep(0.5 * (attempt + 1))
     actor_latency_ms = int((time.monotonic() - actor_started) * 1000)
+    finish_reason = result["choices"][0].get("finish_reason")
     audit_record = {
         "status": "ok", "audit_request_id": audit_request_id,
         "attempt": attempt + 1, "strict_tools": len(upstream["tools"]),
         "actor_latency_ms": actor_latency_ms,
+        "finish_reason": finish_reason,
         "all_tools_strict": all(t["function"].get("strict") is True for t in upstream["tools"]),
         "thinking": upstream["thinking"]["type"], "max_tokens": upstream["max_tokens"],
         "incoming_roles": [m.get("role") for m in original.get("messages", [])],
@@ -475,10 +687,11 @@ async def chat(request: Request):
             m.get("role") == "assistant" and bool(m.get("reasoning_content"))
             for m in upstream["messages"]
         ), "returned_tool_names": [
-            c["function"]["name"] for c in result["choices"][0]["message"].get("tool_calls", [])
+            c["function"]["name"] for c in (result["choices"][0]["message"].get("tool_calls") or [])
         ], "response_reasoning_content": bool(
             result["choices"][0]["message"].get("reasoning_content")
         ),
+        **finish_audit,
     }
     if memory_audit is not None:
         audit_record["memory"] = memory_audit
@@ -496,6 +709,9 @@ async def chat(request: Request):
         "task_id": os.environ.get("WB_OFFICE_TASK_ID", ""),
         "sequence": memory_audit.get("sequence") if isinstance(memory_audit, dict) else None,
         **({"duplicate": memory_audit.get("duplicate")} if isinstance(memory_audit, dict) else {}),
+        **finish_audit,
+        "tools_schema_hash": tools_schema_hash,
+        "finish_reason": finish_reason,
         "original_messages": original.get("messages", []),
         "projected_messages": upstream.get("messages", []),
         "assistant_message": {
@@ -512,7 +728,7 @@ async def chat(request: Request):
         message = result["choices"][0]["message"]
         delta = {k: v for k, v in message.items() if k in
                  {"role", "content", "reasoning_content", "tool_calls"}}
-        if "tool_calls" in delta:
+        if delta.get("tool_calls"):
             delta["tool_calls"] = [dict(call, index=index)
                                    for index, call in enumerate(delta["tool_calls"])]
         base = {k: result[k] for k in ("id", "object", "created", "model") if k in result}

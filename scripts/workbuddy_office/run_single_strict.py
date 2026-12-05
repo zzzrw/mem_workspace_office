@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import secrets
 import shutil
@@ -16,6 +17,7 @@ import socket
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import yaml
@@ -150,6 +152,197 @@ def _confirm_cleanup(root: Path, before: dict[str, set[str]]) -> dict:
             ) and not any(any(r.values()) for r in remaining.values())}
 
 
+def _apply_agent_timeout_override(runtime_path: Path, agent_timeout_sec: float) -> dict[str, Any]:
+    """Inject agents[0].override_timeout_sec and agent_timeout_multiplier=1.0, then verify persistence."""
+    if not isinstance(agent_timeout_sec, (int, float)) or isinstance(agent_timeout_sec, bool):
+        raise ValueError("--agent-timeout-sec must be a positive finite number")
+    timeout_val = float(agent_timeout_sec)
+    if not math.isfinite(timeout_val) or timeout_val <= 0:
+        raise ValueError("--agent-timeout-sec must be a positive finite number")
+
+    runtime = yaml.safe_load(runtime_path.read_text(encoding="utf-8"))
+    if not isinstance(runtime, dict):
+        raise ValueError(f"composed Harbor runtime config is not a mapping: {runtime_path}")
+    agents = runtime.get("agents")
+    if not isinstance(agents, list) or not agents or not isinstance(agents[0], dict):
+        raise ValueError(f"composed Harbor runtime config is missing agents[0]: {runtime_path}")
+
+    agents[0]["override_timeout_sec"] = timeout_val
+    # Office bench defaults set timeout_multiplier=2.0, which Harbor otherwise
+    # applies on top of override_timeout_sec (600 * 2.0 = 1200s). Pin only
+    # agent_timeout_multiplier=1.0 so the verifier keeps timeout_multiplier.
+    runtime["agent_timeout_multiplier"] = 1.0
+    runtime_path.write_text(
+        yaml.safe_dump(runtime, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+
+    reloaded = yaml.safe_load(runtime_path.read_text(encoding="utf-8"))
+    reloaded_agents = reloaded.get("agents") if isinstance(reloaded, dict) else None
+    if (
+        not isinstance(reloaded_agents, list)
+        or not reloaded_agents
+        or not isinstance(reloaded_agents[0], dict)
+        or reloaded_agents[0].get("override_timeout_sec") != timeout_val
+        or reloaded.get("agent_timeout_multiplier") != 1.0
+    ):
+        raise RuntimeError(
+            f"failed to persist agents[0].override_timeout_sec={timeout_val} "
+            f"and agent_timeout_multiplier=1.0 in {runtime_path}"
+        )
+
+    try:
+        from harbor.models.job.config import JobConfig
+    except ImportError:
+        JobConfig = None
+
+    if JobConfig is not None:
+        validated = JobConfig.model_validate(reloaded)
+        if (
+            not validated.agents
+            or validated.agents[0].override_timeout_sec != timeout_val
+            or validated.agent_timeout_multiplier != 1.0
+        ):
+            raise RuntimeError(
+                f"Harbor JobConfig did not preserve agents[0].override_timeout_sec={timeout_val} "
+                "and agent_timeout_multiplier=1.0"
+            )
+
+    return reloaded
+
+
+def _read_jsonl_dicts(path: Path) -> tuple[list[dict[str, Any]], int]:
+    if not path.is_file():
+        return [], 0
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return [], 1
+    rows: list[dict[str, Any]] = []
+    parse_errors = 0
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            item = json.loads(line)
+        except json.JSONDecodeError:
+            parse_errors += 1
+            continue
+        if isinstance(item, dict):
+            rows.append(item)
+        else:
+            parse_errors += 1
+    return rows, parse_errors
+
+
+def _harbor_trial_exception(results_dir: Path | None) -> str | None:
+    if results_dir is None or not results_dir.is_dir():
+        return None
+    for path in sorted(results_dir.rglob("result.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and "trial_name" in data and data.get("exception_info"):
+            exc_info = data["exception_info"]
+            if isinstance(exc_info, dict):
+                return str(exc_info.get("exception_type") or exc_info)
+            return str(exc_info)
+    return None
+
+
+def _compute_normal_termination(
+    *,
+    trajectory_path: Path,
+    audit_path: Path,
+    has_error: bool,
+    max_turns: int | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Determine whether the Office trial terminated normally without truncation/timeout/max_turns."""
+    traj_exists = trajectory_path.is_file()
+    audit_exists = audit_path.is_file()
+    traj_rows, traj_parse_errors = _read_jsonl_dicts(trajectory_path)
+    audit_rows, audit_parse_errors = _read_jsonl_dicts(audit_path)
+
+    actor_steps = [row for row in traj_rows if row.get("event") == "actor_step"]
+    ok_rows = [row for row in audit_rows if row.get("status") == "ok"]
+
+    reconciliation_ok = traj_parse_errors == 0 and audit_parse_errors == 0
+    last_finish_reason: str | None = None
+    has_pending_tool_calls = False
+
+    if actor_steps:
+        actor_calls = max(len(actor_steps), len(ok_rows)) if audit_exists else len(actor_steps)
+        last = actor_steps[-1]
+        raw_reason = last.get("finish_reason")
+        last_finish_reason = raw_reason if raw_reason is None else str(raw_reason)
+        assistant_msg = last.get("assistant_message")
+        tool_calls = assistant_msg.get("tool_calls") if isinstance(assistant_msg, dict) else None
+        has_pending_tool_calls = bool(tool_calls)
+
+        if audit_exists:
+            if len(actor_steps) != len(ok_rows):
+                reconciliation_ok = False
+            else:
+                for step_row, audit_row in zip(actor_steps, ok_rows):
+                    step_raw_reason = step_row.get("finish_reason")
+                    step_finish = step_raw_reason if step_raw_reason is None else str(step_raw_reason)
+                    audit_raw_reason = audit_row.get("finish_reason")
+                    audit_finish = audit_raw_reason if audit_raw_reason is None else str(audit_raw_reason)
+
+                    step_msg = step_row.get("assistant_message")
+                    step_pending_tools = bool(step_msg.get("tool_calls")) if isinstance(step_msg, dict) else False
+                    audit_pending_tools = bool(audit_row.get("returned_tool_names"))
+
+                    step_req_id = step_row.get("audit_request_id")
+                    audit_req_id = audit_row.get("audit_request_id")
+                    if step_req_id is not None and audit_req_id is not None and step_req_id != audit_req_id:
+                        reconciliation_ok = False
+                        break
+                    if step_finish != audit_finish:
+                        reconciliation_ok = False
+                        break
+                    if step_pending_tools != audit_pending_tools:
+                        reconciliation_ok = False
+                        break
+    elif ok_rows:
+        actor_calls = len(ok_rows)
+        last = ok_rows[-1]
+        raw_reason = last.get("finish_reason")
+        last_finish_reason = raw_reason if raw_reason is None else str(raw_reason)
+        has_pending_tool_calls = bool(last.get("returned_tool_names"))
+        if traj_exists:
+            # Trajectory file exists on disk but has zero actor_step rows while
+            # audit recorded completed calls -> partial/lagging trajectory.
+            reconciliation_ok = False
+    else:
+        actor_calls = 0
+
+    hit_max_turns = bool(
+        max_turns is not None
+        and (actor_calls > max_turns or (actor_calls == max_turns and has_pending_tool_calls))
+    )
+    normal_termination = bool(
+        not has_error
+        and reconciliation_ok
+        and actor_calls >= 1
+        and last_finish_reason == "stop"
+        and not has_pending_tool_calls
+        and not hit_max_turns
+    )
+    details: dict[str, Any] = {
+        "actor_calls": actor_calls,
+        "actor_finish_reason": last_finish_reason,
+        "last_finish_reason": last_finish_reason,
+        "has_pending_tool_calls": has_pending_tool_calls,
+        "max_turns": max_turns,
+        "hit_max_turns": hit_max_turns,
+        "trajectory_audit_reconciled": reconciliation_ok,
+    }
+    return normal_termination, details
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-id", default=TASK)
@@ -157,10 +350,13 @@ def main() -> int:
     parser.add_argument("--baseline", choices=("comem",))
     parser.add_argument("--comem-k", type=int, default=4)
     parser.add_argument("--max-turns", type=int)
+    parser.add_argument("--agent-timeout-sec", type=float, default=600.0)
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     if args.max_turns is not None and args.max_turns < 1:
         raise ValueError("--max-turns must be a positive integer")
+    if not math.isfinite(args.agent_timeout_sec) or args.agent_timeout_sec <= 0:
+        raise ValueError("--agent-timeout-sec must be a positive finite number")
     if args.condition and args.baseline:
         raise ValueError("cannot specify both --condition and --baseline")
     validate_hg_preflight(args.condition)
@@ -201,6 +397,8 @@ def main() -> int:
     (root / "run-metadata.json").write_text(json.dumps({
         "run_id": run_id, "task_id": task_id, "category": category,
         "image": image, "bridge_port": port, "endpoint": "DeepSeek /beta strict",
+        "agent_timeout_sec": args.agent_timeout_sec,
+        "agent_timeout_multiplier": 1.0,
     }, indent=2) + "\n")
     env = os.environ.copy()
     source_root = SOURCE
@@ -233,12 +431,15 @@ def main() -> int:
                            "WB_OFFICE_COMEM_K": str(args.comem_k)})
         result_condition = None
     else:
+        bridge_env["WB_OFFICE_MEMORY_MODE"] = "passthrough"
         result_condition = None
     bridge = None
     before = None
     trial_started = time.monotonic()
     result: dict = {"run_root": str(root), "suite": "office", "task_id": task_id, "category": category,
-                    "condition": result_condition, "baseline": args.baseline}
+                    "condition": result_condition, "baseline": args.baseline,
+                    "agent_timeout_sec": args.agent_timeout_sec,
+                    "agent_timeout_multiplier": 1.0}
     try:
         with (root / "bridge.log").open("wb") as stream:
             bridge = subprocess.Popen(
@@ -287,7 +488,7 @@ def main() -> int:
         }, indent=2) + "\n")
         runtime_path = compose_job_config(job, root / "generated", configs_dir=root / "configs",
                                           manifest_path=manifest_path, harness_backend="local")
-        runtime = yaml.safe_load(runtime_path.read_text())
+        runtime = _apply_agent_timeout_override(runtime_path, args.agent_timeout_sec)
         gate = validate_office_runtime(
             repo_root=REPO, canonical_dataset=CANONICAL_DATASET, run_root=root,
             manifest=manifest, runtime=runtime, expected_image=image, selected_task=task_id,
@@ -370,10 +571,8 @@ def main() -> int:
                 result["cleanup_check_error"] = f"{type(exc).__name__}: {exc}"
         audit_path = root / "strict-audit.jsonl"
         if audit_path.exists():
-            ok_rows = [
-                row for row in (json.loads(line) for line in audit_path.read_text().splitlines() if line.strip())
-                if row.get("status") == "ok"
-            ]
+            audit_rows_finally, _ = _read_jsonl_dicts(audit_path)
+            ok_rows = [row for row in audit_rows_finally if row.get("status") == "ok"]
             if ok_rows:
                 prompt_tok = sum(r.get("prompt_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_tokens"), int))
                 comp_tok = sum(r.get("completion_tokens", 0) for r in ok_rows if isinstance(r.get("completion_tokens"), int))
@@ -396,6 +595,18 @@ def main() -> int:
         if isinstance(mem_lat, int):
             timing["memory_latency_ms_total"] = mem_lat
             timing["memory_latency_ratio"] = round(mem_lat / wall_ms, 4) if wall_ms > 0 else None
+        harbor_exception = _harbor_trial_exception(root / "results")
+        normal_termination, termination_details = _compute_normal_termination(
+            trajectory_path=root / "trial-trajectory.jsonl",
+            audit_path=root / "strict-audit.jsonl",
+            has_error=bool(result.get("error") or harbor_exception),
+            max_turns=args.max_turns,
+        )
+        if harbor_exception is not None:
+            termination_details["harbor_exception"] = harbor_exception
+        result["normal_termination"] = normal_termination
+        result["actor_finish_reason"] = termination_details["actor_finish_reason"]
+        result["termination_details"] = termination_details
         result["passed"] = bool(result.get("scored") and
                                 result.get("docker", {}).get("cleanup_passed") and
                                 not result.get("error") and not result.get("memory_close_error") and

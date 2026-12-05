@@ -9,7 +9,13 @@ from copy import deepcopy
 import pytest
 
 from mem_demo.benchmarks.workbuddy_office.baselines.comem_core import (
+    COMEM_DEFAULT_PROMPT_VERSION,
+    COMEM_PROMPTS,
     COMEM_PROMPT_V5,
+    COMEM_REJECTION_KEYS,
+    COMEM_REPETITION_DETECTION,
+    OFFICE_TASK_STATE_PROMPT,
+    OFFICE_TASK_STATE_V2_PROMPT,
     OfficeCoMemCore,
     OpenAICompatibleSummarizer,
     _format_turn,
@@ -84,14 +90,19 @@ def test_comem_core_fails_closed_on_summarizer_error():
 
 
 @pytest.mark.parametrize(
-    ("response", "rejection_reason"),
+    ("response", "rejection_reason", "rejection_bucket"),
     [
-        ({"summary": "Unfinished replacement", "finish_reason": "length"}, "output_truncated"),
-        ({"summary": "Summary #1", "finish_reason": "stop"}, "unchanged_summary"),
+        ({"summary": "Unfinished replacement", "finish_reason": "length"}, "output_truncated", "length"),
+        ({"summary": "Repeated replacement", "finish_reason": "repetition"}, "output_repetition", "repetition"),
+        ({"summary": "Cancelled replacement", "finish_reason": "abort"}, "output_aborted", "abort"),
+        ({"summary": "Missing finish reason", "finish_reason": None}, "missing_finish_reason", "missing_finish_reason"),
+        ({"summary": "Filtered replacement", "finish_reason": "content_filter"}, "unknown_finish_reason", "unknown_finish_reason"),
+        ({"summary": "Empty finish reason", "finish_reason": ""}, "unknown_finish_reason", "unknown_finish_reason"),
+        ({"summary": "Summary #1", "finish_reason": "stop"}, "unchanged_summary", "unchanged_summary"),
     ],
 )
 def test_comem_keeps_raw_history_until_next_accepted_summary(
-    response, rejection_reason, tmp_path, monkeypatch,
+    response, rejection_reason, rejection_bucket, tmp_path, monkeypatch,
 ):
     class Summarizer(_FakeSummarizer):
         def summarize(self, conversation):
@@ -124,7 +135,14 @@ def test_comem_keeps_raw_history_until_next_accepted_summary(
 
     assert update.covered_turns == 6
     assert "out-3" in summarizer.calls[2]
-    assert core.metrics()["rejected_summary_count"] == 1
+    metrics = core.metrics()
+    assert metrics["rejected_summary_count"] == 1
+    expected_counts = {key: 0 for key in COMEM_REJECTION_KEYS}
+    expected_counts[rejection_bucket] = 1
+    assert metrics["rejection_counts"] == expected_counts
+    # Mutating metrics dict must not mutate internal rejection_counts.
+    metrics["rejection_counts"][rejection_bucket] = 99
+    assert core.metrics()["rejection_counts"] == expected_counts
     events = [json.loads(line) for line in trajectory.read_text().splitlines()]
     assert [event["covered_turns"] for event in events] == [2, 2, 6]
     assert events[1]["target_covered_turns"] == 4
@@ -132,7 +150,7 @@ def test_comem_keeps_raw_history_until_next_accepted_summary(
     assert events[1]["finish_reason"] == response["finish_reason"]
 
 
-def test_comem_bridge_uses_configurable_output_and_queue_timeout(monkeypatch):
+def test_comem_bridge_uses_configurable_output_prompt_and_queue_timeout(monkeypatch):
     from mem_demo.benchmarks.workbuddy_office.strict_proxy import _comem_core
 
     monkeypatch.setenv("WB_OFFICE_MEMORY_BASE_URL", "http://127.0.0.1:8123")
@@ -141,16 +159,47 @@ def test_comem_bridge_uses_configurable_output_and_queue_timeout(monkeypatch):
     monkeypatch.setenv("WB_OFFICE_TASK_INSTRUCTION", "Task")
     monkeypatch.delenv("WB_OFFICE_COMEM_MAX_TOKENS", raising=False)
     monkeypatch.delenv("WB_OFFICE_COMEM_REQUEST_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("WB_OFFICE_COMEM_PROMPT_VERSION", raising=False)
+    monkeypatch.delenv("WB_OFFICE_COMEM_REPETITION_DETECTION", raising=False)
+    monkeypatch.delenv("WB_OFFICE_COMEM_DISABLE_THINKING", raising=False)
+    monkeypatch.delenv("WB_OFFICE_COMEM_INCLUDE_COVERED_STEPS", raising=False)
 
-    default = _comem_core(_identity()).summarizer
+    default_core = _comem_core(_identity())
+    default = default_core.summarizer
     assert default.max_output_tokens == 8192
     assert default.http.timeout_seconds == 600
+    assert default.prompt_version == COMEM_DEFAULT_PROMPT_VERSION
+    assert default.repetition_detection is False
+    assert default.disable_thinking is False
+    assert default_core.include_covered_steps is False
+    default_metrics = default_core.metrics()
+    assert default_metrics["disable_thinking"] is False
+    assert default_metrics["include_covered_steps"] is False
+    assert default_metrics["rejection_counts"] == {key: 0 for key in COMEM_REJECTION_KEYS}
 
     monkeypatch.setenv("WB_OFFICE_COMEM_MAX_TOKENS", "2048")
     monkeypatch.setenv("WB_OFFICE_COMEM_REQUEST_TIMEOUT_SECONDS", "180")
-    overridden = _comem_core(_identity()).summarizer
+    monkeypatch.setenv("WB_OFFICE_COMEM_PROMPT_VERSION", "office-task-state-v2")
+    monkeypatch.setenv("WB_OFFICE_COMEM_REPETITION_DETECTION", "1")
+    monkeypatch.setenv("WB_OFFICE_COMEM_DISABLE_THINKING", "1")
+    monkeypatch.setenv("WB_OFFICE_COMEM_INCLUDE_COVERED_STEPS", "1")
+    core = _comem_core(_identity())
+    overridden = core.summarizer
     assert overridden.max_output_tokens == 2048
     assert overridden.http.timeout_seconds == 180
+    assert overridden.prompt_version == "office-task-state-v2"
+    assert overridden.disable_thinking is True
+    assert core.include_covered_steps is True
+    assert core.metrics()["prompt_version"] == "office-task-state-v2"
+    assert core.metrics()["repetition_detection"] is True
+    assert core.metrics()["disable_thinking"] is True
+    assert core.metrics()["include_covered_steps"] is True
+
+    monkeypatch.setenv("WB_OFFICE_COMEM_DISABLE_THINKING", "0")
+    monkeypatch.setenv("WB_OFFICE_COMEM_INCLUDE_COVERED_STEPS", "0")
+    disabled_core = _comem_core(_identity())
+    assert disabled_core.summarizer.disable_thinking is False
+    assert disabled_core.include_covered_steps is False
 
 
 def test_format_turn_preserves_structured_thought_and_content():
@@ -271,7 +320,12 @@ def test_comem_core_rejects_history_tampering():
         core.observe(ident, {"messages": tampered}, request_hash="h3", sequence=3, previous_context="")
 
 
-def test_openai_compatible_summarizer_uses_v5_prompt():
+@pytest.mark.parametrize(("version", "template"), [
+    (None, COMEM_PROMPT_V5),
+    ("office-task-state", OFFICE_TASK_STATE_PROMPT),
+    ("office-task-state-v2", OFFICE_TASK_STATE_V2_PROMPT),
+])
+def test_openai_compatible_summarizer_sends_configured_prompt(version, template):
     captured = {}
 
     class _FakeHttp:
@@ -283,15 +337,33 @@ def test_openai_compatible_summarizer_uses_v5_prompt():
                 "usage": {"prompt_tokens": 50, "completion_tokens": 10},
             }
 
-    client = OpenAICompatibleSummarizer(_FakeHttp(), "deepseek-chat", max_output_tokens=2048)
+    options = {"prompt_version": version} if version is not None else {}
+    client = OpenAICompatibleSummarizer(_FakeHttp(), "deepseek-chat", max_output_tokens=2048, **options)
     out = client.summarize("Turn 1: read file")
     assert captured["path"] == "v1/chat/completions"
     assert captured["body"]["model"] == "deepseek-chat"
     assert captured["body"]["max_tokens"] == 2048
-    assert captured["body"]["messages"][0]["content"] == COMEM_PROMPT_V5.format(conversation="Turn 1: read file")
+    assert captured["body"]["messages"][0]["content"] == template.format(conversation="Turn 1: read file")
+    assert "repetition_detection" not in captured["body"]
     assert out["summary"] == "Fact-only summary"
     assert out["prompt_tokens"] == 50
     assert out["completion_tokens"] == 10
+
+
+def test_summarizer_sends_vllm_repetition_detection_and_keeps_finish_reason():
+    class FakeHttp:
+        def post(self, path, body):
+            assert body["repetition_detection"] == COMEM_REPETITION_DETECTION
+            return {
+                "choices": [{"message": {"content": None}, "finish_reason": "repetition"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 27},
+            }
+
+    client = OpenAICompatibleSummarizer(FakeHttp(), "comem-qwen3-4b", repetition_detection=True)
+    result = client.summarize("Turn 1: read file")
+    assert result["summary"] == ""
+    assert result["finish_reason"] == "repetition"
+    assert result["completion_tokens"] == 27
 
 
 def test_comem_prompt_v5_matches_upstream_verbatim():
@@ -548,3 +620,188 @@ def test_strict_comem_replays_original_projection_and_audit(monkeypatch, tmp_pat
     assert [event["projected_messages"] for event in actor_events] == actor_messages
     assert [event["duplicate"] for event in actor_events] == [False] * 5 + [True, True]
     assert [event["usage"] for event in actor_events] == [usage] * 7
+
+
+def test_summarizer_decoding_params_and_tail_sanitizer(monkeypatch):
+    captured = {}
+
+    class FakeHttp:
+        def post(self, path, body):
+            captured["body"] = body
+            return {
+                "choices": [{
+                    "message": {
+                        "content": "Progress\n- Done.\n```\nassistant\n```\n```\n```",
+                    },
+                    "finish_reason": "stop",
+                }],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+
+    client = OpenAICompatibleSummarizer(
+        FakeHttp(),
+        "comem-qwen3-4b",
+        prompt_version="office-task-state",
+        temperature=0.7,
+        top_p=0.8,
+        top_k=20,
+        presence_penalty=1.0,
+    )
+    res = client.summarize("history")
+    assert captured["body"]["temperature"] == 0.7
+    assert captured["body"]["top_p"] == 0.8
+    assert captured["body"]["top_k"] == 20
+    assert captured["body"]["presence_penalty"] == 1.0
+    assert "repetition_penalty" not in captured["body"]
+    assert res["summary"] == "Progress\n- Done."
+
+    monkeypatch.setenv("WB_OFFICE_MEMORY_BASE_URL", "http://127.0.0.1:8123")
+    monkeypatch.setenv("WB_OFFICE_MEMORY_MODEL", "comem-qwen3-4b")
+    monkeypatch.setenv("WB_OFFICE_MEMORY_API_KEY", "local")
+    monkeypatch.setenv("WB_OFFICE_TASK_INSTRUCTION", "Do task")
+    monkeypatch.setenv("WB_OFFICE_COMEM_PROMPT_VERSION", "office-task-state")
+    monkeypatch.setenv("WB_OFFICE_COMEM_TEMPERATURE", "0.7")
+    monkeypatch.setenv("WB_OFFICE_COMEM_TOP_P", "0.8")
+    monkeypatch.setenv("WB_OFFICE_COMEM_TOP_K", "20")
+    monkeypatch.setenv("WB_OFFICE_COMEM_PRESENCE_PENALTY", "1.0")
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+    core = strict_proxy._comem_core(TrialIdentity("run-1", "task-1", "1", "session-1"))
+    metrics = core.metrics()
+    assert metrics["temperature"] == 0.7
+    assert metrics["top_p"] == 0.8
+    assert metrics["top_k"] == 20
+    assert metrics["presence_penalty"] == 1.0
+    assert metrics["repetition_penalty"] is None
+
+
+def test_office_task_state_v2_prompt_has_five_sections_and_preserves_v1():
+    assert COMEM_PROMPTS["office-task-state"] == OFFICE_TASK_STATE_PROMPT
+    assert COMEM_PROMPTS["office-task-state-v2"] == OFFICE_TASK_STATE_V2_PROMPT
+    for section in ("Progress", "Artifacts", "Verified checks", "Open discrepancies", "Active constraints"):
+        assert section in OFFICE_TASK_STATE_V2_PROMPT
+    assert "{conversation}" in OFFICE_TASK_STATE_V2_PROMPT
+    assert "Verified checks" not in OFFICE_TASK_STATE_PROMPT
+
+
+def test_summarizer_disable_thinking_and_empty_content_handling():
+    captured_bodies = []
+
+    class FakeHttp:
+        def __init__(self, payload):
+            self.payload = payload
+
+        def post(self, path, body):
+            captured_bodies.append(body)
+            return self.payload
+
+    ok_payload = {
+        "choices": [{"message": {"content": "Summary text"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 4},
+    }
+    default_client = OpenAICompatibleSummarizer(FakeHttp(ok_payload), "qwen35-4b")
+    assert default_client.disable_thinking is False
+    default_client.summarize("turn 1")
+    assert "chat_template_kwargs" not in captured_bodies[-1]
+
+    no_think_client = OpenAICompatibleSummarizer(
+        FakeHttp(ok_payload), "qwen35-4b", disable_thinking=True,
+    )
+    assert no_think_client.disable_thinking is True
+    no_think_client.summarize("turn 1")
+    assert captured_bodies[-1]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    empty_stop = {
+        "choices": [{"message": {"content": "   "}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 12, "completion_tokens": 0},
+    }
+    with pytest.raises(RuntimeError, match="empty summary content"):
+        OpenAICompatibleSummarizer(FakeHttp(empty_stop), "qwen35-4b").summarize("turn 1")
+
+    for non_stop_reason in (None, "content_filter"):
+        empty_non_stop = {
+            "choices": [{"message": {"content": None}, "finish_reason": non_stop_reason}],
+            "usage": {"prompt_tokens": 12, "completion_tokens": 0},
+        }
+        res = OpenAICompatibleSummarizer(FakeHttp(empty_non_stop), "qwen35-4b").summarize("turn 1")
+        assert res["summary"] == ""
+        assert res["finish_reason"] is non_stop_reason
+
+
+def test_comem_include_covered_steps_renders_header_and_preserves_replay():
+    summarizer = _FakeSummarizer()
+    core = OfficeCoMemCore(
+        task=TaskSpec("workbuddy", "1.0", "task-1", "Header test"),
+        summarizer=summarizer,
+        step_k=2,
+        include_covered_steps=True,
+    )
+    assert core.metrics()["include_covered_steps"] is True
+    prefix = [{"role": "system", "content": "SYS"}, {"role": "user", "content": "TASK"}]
+    messages = list(prefix)
+    seq_bodies: dict[int, dict] = {}
+    for step in range(1, 8):
+        messages = messages + _tool_turn(step, f"out-{step}")
+        body = {"messages": list(messages)}
+        seq_bodies[step] = body
+        update = core.observe(
+            _identity(), body, request_hash=f"h{step}", sequence=step, previous_context="",
+        )
+        projected = core.project_request(body, sequence=step)["messages"]
+        if step < 5:
+            assert update.context == ""
+            assert projected == body["messages"]
+        elif step in (5, 6):
+            assert update.covered_turns == 2
+            assert update.context.startswith('<summary covered_steps="1..2">\n')
+            assert update.context.endswith("\n</summary>")
+            assert projected[2] == {"role": "user", "content": update.context}
+        else:
+            assert update.covered_turns == 4
+            assert update.context.startswith('<summary covered_steps="1..4">\n')
+            assert projected[2] == {"role": "user", "content": update.context}
+
+    # Replaying sequence 5 still renders covered_steps="1..2", not 1..4.
+    replayed = core.project_request(seq_bodies[5], sequence=5)["messages"]
+    assert replayed[2]["content"].startswith('<summary covered_steps="1..2">\n')
+
+
+def test_comem_rollback_restores_rejection_counts():
+    class RejectThenFailSummarizer(_FakeSummarizer):
+        def summarize(self, conversation):
+            call_num = len(self.calls) + 1
+            if call_num == 2:
+                self.calls.append(conversation)
+                return {
+                    "summary": "partial",
+                    "latency_ms": 10,
+                    "prompt_tokens": 50,
+                    "completion_tokens": 20,
+                    "finish_reason": "length",
+                }
+            if call_num >= 3:
+                self.calls.append(conversation)
+                raise RuntimeError("boom on second boundary")
+            return super().summarize(conversation)
+
+    summarizer = RejectThenFailSummarizer()
+    core = OfficeCoMemCore(
+        task=TaskSpec("workbuddy", "1.0", "task-1", "Rollback rejections"),
+        summarizer=summarizer,
+        step_k=1,
+    )
+    messages = [{"role": "user", "content": "start"}]
+    for step in range(1, 4):
+        messages = messages + _tool_turn(step, f"out-{step}")
+        core.observe(_identity(), {"messages": messages}, request_hash=f"h{step}", sequence=step, previous_context="")
+    assert core.compression_count == 1
+    assert core.metrics()["rejection_counts"]["length"] == 0
+
+    # Replace pending turn 3 and append turns 4 & 5 so turns 3-4 confirm together on sequence 5.
+    messages = messages[:-2] + _tool_turn(3, "changed-3") + _tool_turn(4, "out-4") + _tool_turn(5, "out-5")
+    core.observe(_identity(), {"messages": messages}, request_hash="h4", sequence=4, previous_context="")
+    with pytest.raises(RuntimeError, match="boom on second boundary"):
+        core.observe(_identity(), {"messages": messages}, request_hash="h5", sequence=5, previous_context="")
+
+    assert core.rejected_summary_count == 0
+    assert core.metrics()["rejection_counts"] == {key: 0 for key in COMEM_REJECTION_KEYS}
+
