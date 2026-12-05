@@ -84,14 +84,21 @@ OFFICE_TASK_STATE_V2_PROMPT = (
     "Put the newest completed actions and observed results first. If a previous summary is "
     "included, use it as a source of older facts and keep only the older facts still needed. "
     "Regenerate the handoff from those facts.\n"
+    "Scope every status strictly to the summarized steps: later un-summarized tool calls follow "
+    "below this handoff and supersede earlier state. Never write unqualified global negatives "
+    "(e.g. 'No files written yet' or 'Artifacts: None created'); always scope them as "
+    "'As of these summarized steps, ...'.\n"
     "Use exactly these five sections in order: Progress, Artifacts, Verified checks, "
-    "Open discrepancies, and Active constraints. Use short factual bullets (at most 12 bullets "
+    "Open discrepancies, and Active constraints. Use short factual bullets (at most 25 bullets "
     "total across all sections); write `- None.` if a section has no items. Stop immediately "
     "once Active constraints is complete.\n"
     "In Verified checks, record concrete completed validations, their observed outcomes (counts, "
     "totals, pass/fail checks, exact file paths), and the evidence supporting them so passing "
     "checks are not repeated. Say whether an artifact was created, inspected, or validated only "
     "when the tool evidence directly supports that status.\n"
+    "In Open discrepancies, list only concrete, evidence-backed unresolved issues as of the "
+    "summarized steps. Do not list superseded draft claims or already-resolved items; distinguish "
+    "an unavailable tool or checker (e.g. missing fc-list/soffice) from a failed check or missing data.\n"
     "Preserve exact file paths, errors, and key counts or totals needed to resume or conclude. "
     "For spreadsheets, tables, CSV, JSONL, ledgers, and tool logs, summarize schema, counts, "
     "and verification status with the file path; never dump raw table rows, tuples, logs, code, "
@@ -101,8 +108,8 @@ OFFICE_TASK_STATE_V2_PROMPT = (
     "or recommending future steps. Return only the handoff.\n\n"
     "History to summarize:\n{conversation}\n\n"
     "Write the compact five-section handoff (Progress, Artifacts, Verified checks, "
-    "Open discrepancies, Active constraints). Start with the newest observed progress, "
-    "include each fact once, and stop when done."
+    "Open discrepancies, Active constraints). Scope status strictly to these summarized steps, "
+    "start with the newest observed progress, include each fact once, and stop when done."
 )
 
 COMEM_PROMPTS = {
@@ -337,7 +344,13 @@ class OfficeCoMemCore:
 
     def _format_summary_block(self, summary: str, covered_turns: int) -> str:
         if self.include_covered_steps and covered_turns > 0:
-            return f'<summary covered_steps="1..{covered_turns}">\n{summary}\n</summary>'
+            return (
+                f'<summary covered_steps="1..{covered_turns}">\n'
+                f"[Historical handoff covering steps 1..{covered_turns} only; "
+                f"subsequent tool calls below supersede earlier state.]\n"
+                f"{summary}\n"
+                f"</summary>"
+            )
         return f"<summary>\n{summary}\n</summary>"
 
     def _render_context(self) -> str:

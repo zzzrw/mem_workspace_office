@@ -113,7 +113,7 @@ _TUPLE_ROW_RE = re.compile(r"^\s*[\(\[\{].*[,:].*[\)\]\}]\s*,?\s*$")
 _CSV_ROW_RE = re.compile(r"^\s*[^,\n]+(?:,[^,\n]+){2,}\s*$")
 _IMPERATIVE_ACTION_BULLET_RE = re.compile(
     r"^(?:please\s+)?(?:run|re-?run|verify|re-?verify|check|re-?check|create|write|"
-    r"update|fix|inspect|generate|execute|finalize|submit|open|read|compare|delete|remove)\b",
+    r"update|fix|inspect|generate|execute|finalize|submit|open|compare|delete|remove)\b",
     re.IGNORECASE,
 )
 _FUTURE_SUGGESTION_RE = re.compile(
@@ -128,6 +128,11 @@ _FUTURE_SUGGESTION_RE = re.compile(
     r"\bproceed\s+to\s+(?:run|verify|check|create|write|update|inspect|fix|complete|finalize)\b|"
     r"\bconsider\s+(?:running|verifying|checking|creating|writing|updating|inspecting|fixing)\b"
     r")",
+    re.IGNORECASE,
+)
+_NEGATED_RECOMMENDATION_RE = re.compile(
+    r"\b(?:no|not|without|avoid|forbid(?:den|s)?|never|prohibit(?:ed|s)?|exclude(?:s|d)?)\b"
+    r"[^.\n]{0,40}\b(?:recommend(?:ed|ing|s|ation|ations)?|suggest(?:ed|ing|s|ion|ions)?)\b",
     re.IGNORECASE,
 )
 
@@ -311,7 +316,7 @@ def validate_summary_hard_rules(
     finish_reason: str | None,
     token_counter: Callable[[str], int],
     max_summary_tokens: int = 1500,
-    max_bullets: int = 12,
+    max_bullets: int = 25,
     raw_summary: str | None = None,
 ) -> tuple[bool, list[str], int]:
     """Validate one candidate summary against v6 §4.4 / Stage 2 hard rules.
@@ -343,6 +348,7 @@ def validate_summary_hard_rules(
     bullet_count = 0
     has_pre_section_content = False
     has_imperative_bullet = False
+    has_future_suggestion = False
 
     for line in summary.splitlines():
         heading = _match_section_heading(line)
@@ -361,6 +367,9 @@ def validate_summary_hard_rules(
             bullet_body = _BULLET_PREFIX_RE.sub("", line).strip().lstrip("*_`\"' ")
             if current_section != "Active constraints" and _IMPERATIVE_ACTION_BULLET_RE.match(bullet_body):
                 has_imperative_bullet = True
+        line_for_future = _NEGATED_RECOMMENDATION_RE.sub("", line)
+        if _FUTURE_SUGGESTION_RE.search(line_for_future):
+            has_future_suggestion = True
 
     if has_pre_section_content:
         reasons.append("content_before_first_section")
@@ -382,7 +391,7 @@ def validate_summary_hard_rules(
         reasons.append(f"too_many_bullets:{bullet_count}>{max_bullets}")
     if _has_raw_data_dump(summary):
         reasons.append("raw_table_or_tuple_dump")
-    if _FUTURE_SUGGESTION_RE.search(summary) or has_imperative_bullet:
+    if has_future_suggestion or has_imperative_bullet:
         reasons.append("contains_future_suggestion")
 
     return len(reasons) == 0, reasons, summary_tokens
@@ -636,14 +645,32 @@ class OpenAICompatibleChatClient:
         raise RuntimeError(f"Upstream chat completion failed: {type(last_exc).__name__}")
 
 
+_HEREDOC_RE = re.compile(
+    r"<<-?\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?[^\n]*\n(.*?)(?:\n[ \t]*\1(?=[ \t]*(?:\n|$))|$)",
+    re.DOTALL,
+)
 _BASH_PATH_RE = re.compile(
-    r"(?:[\w./-]+\.(?:py|sh|csv|tsv|xlsx|xls|json|jsonl|md|txt|pdf|docx|pptx|html|yaml|yml|xml|log))"
-    r"|(?:/[\w./-]+)"
+    r"(?:(?<=^)|(?<=[\s'\"=:(]))"
+    r"(?:(?:/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)"
+    r"|(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:py|sh|csv|tsv|xlsx|xls|json|jsonl|md|txt|pdf|docx|pptx|html|yaml|yml|xml|log)))"
+    r"(?=$|[\s'\"=:),;])"
+)
+# Inside heredoc code bodies, only capture quoted/explicit data or script file paths
+# (never Python attribute accesses like s.shapes, p.slide_height, or XPath .//p:cNvPr).
+_HEREDOC_DATA_PATH_RE = re.compile(
+    r"(?<=[\"'(\s])"
+    r"(?:(?:/[A-Za-z0-9._-]+/[A-Za-z0-9._/-]+)"
+    r"|(?:[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*\.(?:csv|tsv|xlsx|xls|json|jsonl|md|txt|pdf|docx|pptx|html|yaml|yml|xml|log)))"
+    r"(?=[\"')\s,;:])"
 )
 
 
 def _bash_signature(command: str) -> dict[str, Any]:
-    cmd = " ".join(command.strip().split())
+    # Strip inline heredoc bodies from shell token/intent parsing, while still extracting
+    # real deliverable/input file paths referenced inside heredocs so swapped files fail comparison.
+    heredoc_bodies = [m.group(2) for m in _HEREDOC_RE.finditer(command)]
+    stripped_heredoc = _HEREDOC_RE.sub("", command)
+    cmd = " ".join(stripped_heredoc.strip().split())
     lower = cmd.lower()
     if any(tok in lower for tok in ("pytest", "unittest", "assert", "verify", "validate")):
         intent = "verify"
@@ -655,7 +682,10 @@ def _bash_signature(command: str) -> dict[str, Any]:
         intent = "file_op"
     else:
         intent = "shell"
-    ordered_paths = _BASH_PATH_RE.findall(cmd)
+    shell_paths = _BASH_PATH_RE.findall(cmd)
+    heredoc_paths = [p for body in heredoc_bodies for p in _HEREDOC_DATA_PATH_RE.findall(body)]
+    # Deduplicate repeated occurrences of the same path while preserving first-seen order.
+    ordered_paths = list(dict.fromkeys(shell_paths + heredoc_paths))
     norm_tokens = re.findall(r"[A-Za-z0-9_./:=+-]+", cmd)
     return {"intent": intent, "paths": ordered_paths, "tokens": norm_tokens}
 
@@ -769,7 +799,7 @@ def _suppress_trajectory_log_env():
 
 
 def _build_effective_teacher_prompt(
-    student_prompt: str, attempt: int, prev_reasons: list[str] | None,
+    student_prompt: str, attempt: int, prev_reasons: list[str] | None, *, max_bullets: int = 25,
 ) -> str:
     if attempt > 0 and prev_reasons:
         return (
@@ -778,7 +808,7 @@ def _build_effective_teacher_prompt(
             + "; ".join(prev_reasons)
             + "). Rewrite the handoff strictly following all five sections in exact order "
             "(Progress, Artifacts, Verified checks, Open discrepancies, Active constraints), "
-            "with at least one short bullet per section (or `- None.`), at most 12 bullets total, "
+            f"with at least one short bullet per section (or `- None.`), at most {max_bullets} bullets total, "
             "zero markdown tables or row dumps, zero future recommendations, and zero <think>, "
             "</think>, or reserved chat tokens."
         )
@@ -800,7 +830,7 @@ class _RollingTeacherSummarizer:
         prompt_version: str = PROMPT_VERSION,
         model: str = DEFAULT_TEACHER_MODEL,
         max_summary_tokens: int = 1500,
-        max_bullets: int = 12,
+        max_bullets: int = 25,
         max_retries_on_filter: int = 1,
     ) -> None:
         self.task_id = task_id
@@ -844,7 +874,9 @@ class _RollingTeacherSummarizer:
         passed = False
 
         for attempt in range(self.max_retries_on_filter + 1):
-            effective_prompt = _build_effective_teacher_prompt(student_prompt, attempt, last_reasons)
+            effective_prompt = _build_effective_teacher_prompt(
+                student_prompt, attempt, last_reasons, max_bullets=self.max_bullets,
+            )
             effective_hash = sha256_text(effective_prompt)
             cache_key = CandidateCache.make_key(
                 self.trial_sha_prefix,
@@ -940,6 +972,7 @@ def make_teacher_callable(
     max_tokens: int = 2048,
     temperature: float = 0.2,
     teacher_thinking: bool = False,
+    max_bullets: int = 25,
 ) -> Callable[[str, int, str, int, list[str] | None], dict[str, Any]]:
     """Build teacher API callable supporting optional corrective retry prompt on hard-rule failure."""
 
@@ -950,7 +983,9 @@ def make_teacher_callable(
         attempt: int,
         prev_reasons: list[str] | None,
     ) -> dict[str, Any]:
-        prompt = _build_effective_teacher_prompt(student_prompt, attempt, prev_reasons)
+        prompt = _build_effective_teacher_prompt(
+            student_prompt, attempt, prev_reasons, max_bullets=max_bullets,
+        )
         body: dict[str, Any] = {
             "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens,
@@ -1033,7 +1068,7 @@ def extract_boundaries_for_trial(
     max_input_chars: int = 260_000,
     per_result_char_cap: int = 12000,
     max_summary_tokens: int = 1500,
-    max_bullets: int = 12,
+    max_bullets: int = 25,
     max_retries_on_filter: int = 1,
     teacher_model: str = DEFAULT_TEACHER_MODEL,
     teacher_fingerprint: str | None = None,
@@ -1488,7 +1523,7 @@ def build_sft_dataset(
     max_input_chars: int = 260_000,
     per_result_char_cap: int = 12000,
     max_summary_tokens: int = 1500,
-    max_bullets: int = 12,
+    max_bullets: int = 25,
     max_retries_on_filter: int = 1,
     val_task_count: int = 2,
     explicit_val_tasks: list[str] | None = None,
@@ -1622,8 +1657,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-input-chars", type=int, default=260000)
     parser.add_argument("--per-result-char-cap", type=int, default=12000)
     parser.add_argument("--max-summary-tokens", type=int, default=1500)
-    parser.add_argument("--max-bullets", type=int, default=12)
+    parser.add_argument("--max-bullets", type=int, default=25)
     parser.add_argument("--max-retries-on-filter", type=int, default=1)
+    parser.add_argument("--cache-file", type=Path, default=None,
+                        help="Optional resumable teacher_cache.jsonl path to reuse across runs")
     parser.add_argument("--teacher-max-tokens", type=int, default=2048)
     parser.add_argument("--teacher-temperature", type=float, default=0.2)
     parser.add_argument("--teacher-thinking", action="store_true")
@@ -1653,6 +1690,7 @@ def main(argv: list[str] | None = None) -> int:
         max_tokens=args.teacher_max_tokens,
         temperature=args.teacher_temperature,
         teacher_thinking=args.teacher_thinking,
+        max_bullets=args.max_bullets,
     )
     t_fp = _teacher_fingerprint(
         args.teacher_model,
@@ -1693,6 +1731,7 @@ def main(argv: list[str] | None = None) -> int:
         teacher_model=args.teacher_model,
         teacher_fingerprint=t_fp,
         actor_probe_fn=actor_probe_fn,
+        cache_path=args.cache_file,
     )
     print(json.dumps({
         "status": "ok",

@@ -679,6 +679,8 @@ def test_office_task_state_v2_prompt_has_five_sections_and_preserves_v1():
     assert COMEM_PROMPTS["office-task-state-v2"] == OFFICE_TASK_STATE_V2_PROMPT
     for section in ("Progress", "Artifacts", "Verified checks", "Open discrepancies", "Active constraints"):
         assert section in OFFICE_TASK_STATE_V2_PROMPT
+    assert "at most 25 bullets" in OFFICE_TASK_STATE_V2_PROMPT
+    assert "supersede earlier state" in OFFICE_TASK_STATE_V2_PROMPT
     assert "{conversation}" in OFFICE_TASK_STATE_V2_PROMPT
     assert "Verified checks" not in OFFICE_TASK_STATE_PROMPT
 
@@ -752,17 +754,26 @@ def test_comem_include_covered_steps_renders_header_and_preserves_replay():
             assert projected == body["messages"]
         elif step in (5, 6):
             assert update.covered_turns == 2
-            assert update.context.startswith('<summary covered_steps="1..2">\n')
+            assert update.context.startswith(
+                '<summary covered_steps="1..2">\n'
+                "[Historical handoff covering steps 1..2 only; subsequent tool calls below supersede earlier state.]\n"
+            )
             assert update.context.endswith("\n</summary>")
             assert projected[2] == {"role": "user", "content": update.context}
         else:
             assert update.covered_turns == 4
-            assert update.context.startswith('<summary covered_steps="1..4">\n')
+            assert update.context.startswith(
+                '<summary covered_steps="1..4">\n'
+                "[Historical handoff covering steps 1..4 only; subsequent tool calls below supersede earlier state.]\n"
+            )
             assert projected[2] == {"role": "user", "content": update.context}
 
     # Replaying sequence 5 still renders covered_steps="1..2", not 1..4.
     replayed = core.project_request(seq_bodies[5], sequence=5)["messages"]
-    assert replayed[2]["content"].startswith('<summary covered_steps="1..2">\n')
+    assert replayed[2]["content"].startswith(
+        '<summary covered_steps="1..2">\n'
+        "[Historical handoff covering steps 1..2 only; subsequent tool calls below supersede earlier state.]\n"
+    )
 
 
 def test_comem_rollback_restores_rejection_counts():

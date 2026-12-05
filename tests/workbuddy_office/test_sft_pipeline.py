@@ -342,13 +342,29 @@ def test_hard_rule_filter_accepts_valid_v2_and_rejects_violations():
     ok, reasons, _ = validate_summary_hard_rules(swapped, finish_reason="stop", token_counter=word_counter)
     assert not ok and any(r.startswith("wrong_section_order") for r in reasons)
 
-    # Too many bullets (> 12)
+    # Too many bullets (> max_bullets)
     many_bullets = (
-        "Progress\n" + "\n".join(f"- item {i}" for i in range(10)) + "\n\n"
+        "Progress\n" + "\n".join(f"- item {i}" for i in range(23)) + "\n\n"
         "Artifacts\n- a\n\nVerified checks\n- b\n\nOpen discrepancies\n- c\n\nActive constraints\n- d"
     )
     ok, reasons, _ = validate_summary_hard_rules(many_bullets, finish_reason="stop", token_counter=word_counter)
     assert not ok and any(r.startswith("too_many_bullets") for r in reasons)
+
+    # Past-tense "- Read ..." and negated constraint "no investment recommendations" must NOT false-positive.
+    past_read_and_constraint = VALID_V2_SUMMARY.replace(
+        "- Parsed 3 source ledgers and reconciled 120 entries.",
+        "- Read all seven input files; no input files modified.",
+    ).replace(
+        "- Must preserve exact sheet names and two-decimal currency formatting.",
+        "- Report factual metrics only with no investment recommendations.",
+    )
+    ok, reasons, _ = validate_summary_hard_rules(past_read_and_constraint, finish_reason="stop", token_counter=word_counter)
+    assert ok and reasons == []
+
+    # Unnegated "Recommendation:" / "Suggestion:" MUST still be rejected.
+    rec_heading = VALID_V2_SUMMARY.replace("- None.", "- Recommendation: re-check sheet totals.")
+    ok, reasons, _ = validate_summary_hard_rules(rec_heading, finish_reason="stop", token_counter=word_counter)
+    assert not ok and "contains_future_suggestion" in reasons
 
     # Markdown table dump
     table_dump = VALID_V2_SUMMARY + "\n| col1 | col2 |\n| --- | --- |\n| 1 | 2 |"
@@ -762,6 +778,37 @@ def test_probe_bash_command_comparison_and_missing_tools_fail_closed(tmp_path):
     assert compare_actor_actions(bash_a, "tool_calls", bash_rm, "tool_calls")["action_match"] is False
     assert compare_actor_actions(bash_v1, "tool_calls", bash_v2, "tool_calls")["action_match"] is False
     assert compare_actor_actions(bash_cp1, "tool_calls", bash_cp2, "tool_calls")["action_match"] is False
+
+    # Inline Python heredocs (with expressions like p.slide_width/p.slide_height, s.shapes, .//p:cNvPr)
+    # must not create spurious path mismatches when running the same build script & output file.
+    heredoc_ref = {"tool_calls": [{"function": {"name": "Bash", "arguments": json.dumps({
+        "command": (
+            "cd /workspace && python3 /tmp/build.py && python3 - <<'EOF'\n"
+            "from pptx import Presentation\n"
+            "p = Presentation('output/board.pptx')\n"
+            "print(p.slide_width/p.slide_height, len(s.shapes), './/p:cNvPr')\n"
+            "EOF\nls -lh output/board.pptx"
+        )
+    })}}]}
+    heredoc_pred = {"tool_calls": [{"function": {"name": "Bash", "arguments": json.dumps({
+        "command": (
+            "cd /workspace && python3 /tmp/build.py && ls -lh output/board.pptx && python3 - <<'EOF'\n"
+            "print('ok')\n"
+            "EOF"
+        )
+    })}}]}
+    assert compare_actor_actions(heredoc_ref, "tool_calls", heredoc_pred, "tool_calls")["action_match"] is True
+
+    # Swapped deliverable file path INSIDE heredoc must still fail comparison.
+    heredoc_swapped = {"tool_calls": [{"function": {"name": "Bash", "arguments": json.dumps({
+        "command": (
+            "cd /workspace && python3 /tmp/build.py && python3 - <<'EOF'\n"
+            "from pptx import Presentation\n"
+            "p = Presentation('output/other_board.pptx')\n"
+            "EOF"
+        )
+    })}}]}
+    assert compare_actor_actions(heredoc_ref, "tool_calls", heredoc_swapped, "tool_calls")["action_match"] is False
 
     # Multiplicity mismatch (1 Bash call vs 2 Bash calls).
     two_bash = {"tool_calls": bash_a["tool_calls"] * 2}
