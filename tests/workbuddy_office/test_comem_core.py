@@ -805,3 +805,37 @@ def test_comem_rollback_restores_rejection_counts():
     assert core.rejected_summary_count == 0
     assert core.metrics()["rejection_counts"] == {key: 0 for key in COMEM_REJECTION_KEYS}
 
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("</think>\n\nProgress\n- Done.", "Progress\n- Done."),
+        ("Progress\n- Done.\n</think>", "Progress\n- Done."),
+        ("</think>\nProgress\n- Done.\n</think>\n</think>", "Progress\n- Done."),
+        ("Progress\n- Done.\n</think>\n```\nassistant\n```\n```", "Progress\n- Done."),
+        ("<think>kept</think>\nProgress\n- Done.", "<think>kept</think>\nProgress\n- Done."),
+        ("<think>kept</think>\nProgress\n- Done.\n</think>", "<think>kept</think>\nProgress\n- Done."),
+        ("<think>kept</think></think>", "<think>kept</think>"),
+        ("foo</think><think>bar</think>", "foo</think><think>bar</think>"),
+        ("foo</think><think>bar</think></think>", "foo</think><think>bar</think>"),
+        ("  </think>  ", ""),
+    ],
+)
+def test_sanitize_summary_tail_strips_unpaired_close_think_tags(raw, expected):
+    from mem_demo.benchmarks.workbuddy_office.baselines.comem_core import _sanitize_summary_tail
+
+    assert _sanitize_summary_tail(raw) == expected
+
+
+def test_summarizer_rejects_stop_response_containing_only_stray_close_think():
+    class FakeHttp:
+        def post(self, path, body):
+            return {
+                "choices": [{"message": {"content": "  </think>\n"}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2},
+            }
+
+    client = OpenAICompatibleSummarizer(FakeHttp(), "qwen3.5-4b", disable_thinking=True)
+    with pytest.raises(RuntimeError, match="empty summary content"):
+        client.summarize("Turn 1")
+

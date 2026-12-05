@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import math
 import os
+import re
 import secrets
 import signal
 import subprocess
@@ -23,6 +24,7 @@ import time
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 REPO = Path(__file__).resolve().parents[2]
 PYTHON = REPO / ".venv-office/bin/python"
@@ -346,8 +348,44 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-manage-vllm", action="store_true", help="Do not start/stop vLLM container")
     ap.add_argument("--keep-vllm", action="store_true", help="Keep vLLM running after smoke completes")
     ap.add_argument("--stage0", action="store_true", help="Enforce Stage 0 dev-regression 4-task allowlist")
+    ap.add_argument("--upstream-url", default=None, help="Optional upstream chat-completions URL")
+    ap.add_argument("--actor-model", default=None, help="Optional Actor model name")
+    ap.add_argument("--api-key-env", default=None, help="Optional credential key name in credentials.local.json")
     ap.add_argument("--run-dir", type=Path, default=None, help="Optional custom output dir under runs/")
     return ap
+
+
+_API_KEY_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_upstream_url(url: str) -> str:
+    cleaned = url.strip()
+    parsed = urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("--upstream-url must not contain embedded credentials")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("--upstream-url has invalid port") from None
+    if parsed.scheme == "https" and bool(parsed.hostname):
+        return cleaned
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
+        return cleaned
+    raise ValueError("--upstream-url must use https:// with a host or loopback http://")
+
+
+def _validate_api_key_env(value: str) -> str:
+    cleaned = value.strip()
+    if not _API_KEY_ENV_RE.fullmatch(cleaned):
+        raise ValueError("--api-key-env must match ^[A-Za-z_][A-Za-z0-9_]*$")
+    return cleaned
+
+
+def _validate_actor_model(value: str) -> str:
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("--actor-model must be a non-empty string")
+    return cleaned
 
 
 def _build_task_command(task_id: str, task_dir: Path, args: argparse.Namespace) -> list[str]:
@@ -381,6 +419,21 @@ def _build_task_env(args: argparse.Namespace, *, base_env: dict[str, str] | None
     env["PYTHONPATH"] = f"{REPO / 'src'}:{REPO / 'upstream/workbuddy-bench/src'}"
     env["WB_OFFICE_ACTOR_FINISH_GUIDANCE"] = "0"
     env["WB_BENCH_SUBSET"] = "office"
+    upstream_url = getattr(args, "upstream_url", None)
+    if upstream_url is not None:
+        env["WB_OFFICE_UPSTREAM_URL"] = _validate_upstream_url(str(upstream_url))
+    else:
+        env.pop("WB_OFFICE_UPSTREAM_URL", None)
+    actor_model = getattr(args, "actor_model", None)
+    if actor_model is not None:
+        env["WB_OFFICE_DEEPSEEK_MODEL"] = _validate_actor_model(str(actor_model))
+    else:
+        env.pop("WB_OFFICE_DEEPSEEK_MODEL", None)
+    api_key_env = getattr(args, "api_key_env", None)
+    if api_key_env is not None:
+        env["WB_OFFICE_API_KEY_ENV"] = _validate_api_key_env(str(api_key_env))
+    else:
+        env.pop("WB_OFFICE_API_KEY_ENV", None)
     if args.baseline == "full":
         for key in list(env):
             if key.startswith(("WB_OFFICE_MEMORY_", "WB_OFFICE_COMEM_")):
@@ -511,6 +564,21 @@ def main() -> int:
             ap.error(
                 f"--stage0 allows only dev-regression tasks {DEFAULT_TASKS}; got disallowed: {disallowed}"
             )
+    if args.upstream_url is not None:
+        try:
+            args.upstream_url = _validate_upstream_url(args.upstream_url)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if args.actor_model is not None:
+        try:
+            args.actor_model = _validate_actor_model(args.actor_model)
+        except ValueError as exc:
+            ap.error(str(exc))
+    if args.api_key_env is not None:
+        try:
+            args.api_key_env = _validate_api_key_env(args.api_key_env)
+        except ValueError as exc:
+            ap.error(str(exc))
 
     run_id = f"workbuddy-office-{args.baseline}-smoke-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(3)}"
     run_root = (args.run_dir or (REPO / "runs" / run_id)).resolve()
@@ -548,6 +616,9 @@ def main() -> int:
             "model_dir": args.model_dir,
             "vllm_start_script": args.vllm_start_script,
             "stage0": args.stage0,
+            "upstream_url": args.upstream_url,
+            "actor_model": args.actor_model,
+            "api_key_env": args.api_key_env,
         },
         "tasks": {},
     }

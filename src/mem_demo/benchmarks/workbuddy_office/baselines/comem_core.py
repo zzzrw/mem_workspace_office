@@ -116,11 +116,42 @@ _TAIL_LEAK_RE = re.compile(
     r"(?:\n+(?:assistant|user)\s*\n+)?(?:\n*```[ \t]*)+$",
     re.IGNORECASE,
 )
+_LEADING_CLOSE_THINK_RE = re.compile(r"^\s*</think>\s*", re.IGNORECASE)
+_THINK_TAG_RE = re.compile(r"</?think>", re.IGNORECASE)
+
+
+def _strip_unpaired_close_think(text: str) -> str:
+    """Strip stray leading/trailing unpaired </think> tags without touching paired blocks."""
+    cleaned = text.strip()
+    while True:
+        match = _LEADING_CLOSE_THINK_RE.match(cleaned)
+        if not match:
+            break
+        cleaned = cleaned[match.end():].strip()
+    while cleaned:
+        depth = 0
+        last_match: re.Match[str] | None = None
+        last_unpaired_close = False
+        for match in _THINK_TAG_RE.finditer(cleaned):
+            last_match = match
+            if match.group(0).lower() == "<think>":
+                depth += 1
+                last_unpaired_close = False
+            elif depth > 0:
+                depth -= 1
+                last_unpaired_close = False
+            else:
+                last_unpaired_close = True
+        if last_match is not None and last_unpaired_close and not cleaned[last_match.end():].strip():
+            cleaned = cleaned[:last_match.start()].strip()
+        else:
+            break
+    return cleaned
 
 
 def _sanitize_summary_tail(text: str) -> str:
-    """Strip trailing empty code-fence / leaked role-tag artifacts from a summary."""
-    cleaned = text.strip()
+    """Strip stray unpaired </think> tags and trailing empty code-fence / leaked role-tag artifacts."""
+    cleaned = _strip_unpaired_close_think(text)
     if not cleaned:
         return cleaned
     if re.search(r"\n(?:assistant|user)\s*\n```", cleaned, re.IGNORECASE) or cleaned.endswith("```\n```"):
@@ -132,7 +163,7 @@ def _sanitize_summary_tail(text: str) -> str:
         if not stripped:
             break
         cleaned = stripped
-    return cleaned
+    return _strip_unpaired_close_think(cleaned)
 
 
 class OpenAICompatibleSummarizer:
@@ -206,13 +237,13 @@ class OpenAICompatibleSummarizer:
         if finish_reason is not None and not isinstance(finish_reason, str):
             raise RuntimeError("CoMem summarizer returned an invalid finish reason")
         content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
+        summary = _sanitize_summary_tail(content) if isinstance(content, str) else ""
+        if not summary:
             if finish_reason == "stop":
                 raise RuntimeError("CoMem summarizer returned empty summary content")
-            content = ""
         usage = response.get("usage") if isinstance(response.get("usage"), dict) else {}
         return {
-            "summary": _sanitize_summary_tail(content),
+            "summary": summary,
             "latency_ms": latency_ms,
             "prompt_tokens": int(usage.get("prompt_tokens", 0) or 0),
             "completion_tokens": int(usage.get("completion_tokens", 0) or 0),

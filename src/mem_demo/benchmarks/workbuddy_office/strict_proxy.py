@@ -11,6 +11,7 @@ import time
 import asyncio
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import FastAPI, Request
@@ -31,6 +32,7 @@ from mem_demo.protocol import TaskSpec
 
 ALLOWED_TOOLS = frozenset({"Read", "Write", "Edit", "Bash", "Glob", "Grep"})
 OFFICE_MAX_TOKENS = 32768
+DEFAULT_UPSTREAM_URL = "https://api.deepseek.com/beta/chat/completions"
 ALLOWED_SCHEMA_KEYS = frozenset({
     "type", "description", "properties", "required", "additionalProperties",
     "items", "enum", "anyOf", "default", "$schema", "minimum", "maximum",
@@ -252,6 +254,24 @@ class ToolsSchemaError(ValueError):
             "expected_tools_schema_hash": expected_hash,
             "actual_tools_schema_hash": actual_hash,
         }
+
+
+def _validated_upstream_url() -> str:
+    raw = os.environ.get("WB_OFFICE_UPSTREAM_URL")
+    if raw is None or raw == "":
+        return DEFAULT_UPSTREAM_URL
+    url = raw.strip()
+    if not url or any(ch.isspace() for ch in url):
+        raise ValueError("invalid Office upstream URL")
+    parsed = urlparse(url)
+    _ = parsed.port
+    if parsed.username or parsed.password:
+        raise ValueError("upstream URL must not embed credentials")
+    if parsed.scheme == "https" and parsed.hostname:
+        return url
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
+        return url
+    raise ValueError("invalid Office upstream URL")
 
 
 def _tools_schema_hash(tools: list[dict[str, Any]]) -> str:
@@ -621,7 +641,11 @@ async def chat(request: Request):
     key = os.environ.get("DEEPSEEK_API_KEY")
     if not key:
         return JSONResponse({"error": "DeepSeek credential unavailable"}, status_code=503)
-    url = "https://api.deepseek.com/beta/chat/completions"
+    try:
+        url = _validated_upstream_url()
+    except ValueError:
+        _audit({"status": "upstream_config_error", "error_type": "ValueError"})
+        return JSONResponse({"error": "invalid Office upstream URL"}, status_code=503)
     audit_request_id = secrets.token_hex(16)
     actor_started = time.monotonic()
     for attempt in range(3):
@@ -699,8 +723,23 @@ async def chat(request: Request):
     if isinstance(usage, dict):
         for key_name in ("prompt_tokens", "completion_tokens",
                          "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
-            if isinstance(usage.get(key_name), int):
-                audit_record[key_name] = usage[key_name]
+            val = usage.get(key_name)
+            if type(val) is int:
+                audit_record[key_name] = val
+        details = usage.get("prompt_tokens_details")
+        if (
+            isinstance(details, dict)
+            and type(details.get("cached_tokens")) is int
+            and details["cached_tokens"] >= 0
+            and type(audit_record.get("prompt_tokens")) is int
+        ):
+            cached_tokens = details["cached_tokens"]
+            if "prompt_cache_hit_tokens" not in audit_record:
+                audit_record["prompt_cache_hit_tokens"] = cached_tokens
+            if "prompt_cache_miss_tokens" not in audit_record:
+                audit_record["prompt_cache_miss_tokens"] = max(
+                    0, audit_record["prompt_tokens"] - cached_tokens,
+                )
     _audit(audit_record)
     assistant_msg = result["choices"][0]["message"]
     append_trajectory_event({

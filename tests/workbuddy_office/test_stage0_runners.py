@@ -1102,3 +1102,157 @@ class TestSmokeRunnerCliAndBaseline:
         assert summary["normal_termination"] is True
         captured = capsys.readouterr().out
         assert "norm=True" in captured
+
+
+class TestUpstreamActorConfiguration:
+    def test_resolve_upstream_settings_defaults_and_custom_maas(self) -> None:
+        api_key_env, actor_model, upstream_url = run_single_strict._resolve_upstream_settings({})
+        assert api_key_env == "DEEPSEEK_API_KEY"
+        assert actor_model == "deepseek-chat"
+        assert upstream_url == "https://api.deepseek.com/beta/chat/completions"
+
+        maas_url = "https://llm-8i21v60ctya6ew8d.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        api_key_env, actor_model, upstream_url = run_single_strict._resolve_upstream_settings({
+            "WB_OFFICE_API_KEY_ENV": "MAAS_API_KEY",
+            "WB_OFFICE_DEEPSEEK_MODEL": "deepseek-v4-pro",
+            "WB_OFFICE_UPSTREAM_URL": maas_url,
+        })
+        assert api_key_env == "MAAS_API_KEY"
+        assert actor_model == "deepseek-v4-pro"
+        assert upstream_url == maas_url
+
+        # Loopback http allowed for local tests
+        _, _, local_url = run_single_strict._resolve_upstream_settings({
+            "WB_OFFICE_UPSTREAM_URL": "http://127.0.0.1:9000/v1/chat/completions",
+        })
+        assert local_url == "http://127.0.0.1:9000/v1/chat/completions"
+
+    @pytest.mark.parametrize(
+        "bad_url",
+        [
+            "http://example.com/v1/chat/completions",
+            "http://localhost.evil.com/v1/chat/completions",
+            "ftp://api.deepseek.com/v1",
+            "https://user:secret_tok_123@api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com:notaport/v1/chat/completions",
+            "https://:443/v1/chat/completions",
+        ],
+    )
+    def test_resolve_upstream_settings_rejects_insecure_url_without_echoing(self, bad_url: str) -> None:
+        with pytest.raises(ValueError, match="upstream URL") as excinfo:
+            run_single_strict._resolve_upstream_settings({"WB_OFFICE_UPSTREAM_URL": bad_url})
+        assert "secret_tok_123" not in str(excinfo.value)
+        assert bad_url not in str(excinfo.value)
+
+    @pytest.mark.parametrize("bad_env", ["sk-not-an-env-name", "1BAD_NAME", "密钥_KEY"])
+    def test_resolve_upstream_settings_rejects_invalid_api_key_env(self, bad_env: str) -> None:
+        with pytest.raises(ValueError, match="WB_OFFICE_API_KEY_ENV") as excinfo:
+            run_single_strict._resolve_upstream_settings({"WB_OFFICE_API_KEY_ENV": bad_env})
+        assert bad_env not in str(excinfo.value)
+
+    @pytest.mark.parametrize(
+        "bad_args",
+        [
+            ["--upstream-url", "https://user:secret_tok_456@example.com/v1"],
+            ["--upstream-url", "https://example.com:badport/v1"],
+            ["--upstream-url", "https://:443/v1"],
+            ["--actor-model", "   "],
+            ["--api-key-env", "sk-secret-key"],
+        ],
+    )
+    def test_smoke_main_rejects_invalid_upstream_cli_args_without_echoing_secrets(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], bad_args: list[str]
+    ) -> None:
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "run_comem_smoke.py",
+                "--baseline", "full",
+                *bad_args,
+                "--run-dir", str(tmp_path / "bad-cli"),
+            ],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            run_comem_smoke.main()
+        assert excinfo.value.code == 2
+        stderr = capsys.readouterr().err
+        assert "secret_tok_456" not in stderr
+        assert "sk-secret-key" not in stderr
+
+    @pytest.mark.parametrize("baseline", ["full", "comem"])
+    def test_smoke_build_task_env_forwards_and_clears_upstream_flags(self, baseline: str) -> None:
+        maas_url = "https://llm-8i21v60ctya6ew8d.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        parser = run_comem_smoke._build_parser()
+        args = parser.parse_args([
+            "--baseline", baseline,
+            "--upstream-url", maas_url,
+            "--actor-model", "deepseek-v4-pro",
+            "--api-key-env", "MAAS_API_KEY",
+        ])
+        env = run_comem_smoke._build_task_env(args, base_env={"PATH": "/usr/bin"})
+        assert env["WB_OFFICE_UPSTREAM_URL"] == maas_url
+        assert env["WB_OFFICE_DEEPSEEK_MODEL"] == "deepseek-v4-pro"
+        assert env["WB_OFFICE_API_KEY_ENV"] == "MAAS_API_KEY"
+
+        # Omitting the flags strips inherited overrides to prevent cross-run leakage.
+        default_args = parser.parse_args(["--baseline", baseline])
+        clean_env = run_comem_smoke._build_task_env(
+            default_args,
+            base_env={
+                "PATH": "/usr/bin",
+                "WB_OFFICE_UPSTREAM_URL": maas_url,
+                "WB_OFFICE_DEEPSEEK_MODEL": "deepseek-v4-pro",
+                "WB_OFFICE_API_KEY_ENV": "MAAS_API_KEY",
+            },
+        )
+        assert "WB_OFFICE_UPSTREAM_URL" not in clean_env
+        assert "WB_OFFICE_DEEPSEEK_MODEL" not in clean_env
+        assert "WB_OFFICE_API_KEY_ENV" not in clean_env
+
+    def test_smoke_main_records_upstream_config_and_rejects_bad_url(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        maas_url = "https://llm-8i21v60ctya6ew8d.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions"
+        run_dir = tmp_path / "maas-full"
+        monkeypatch.setattr(
+            run_comem_smoke,
+            "_run_one_task",
+            lambda tid, _root, _env, _args, **_kwargs: {
+                "task_id": tid,
+                "status": "ok",
+                "reward": 0.9,
+                "normal_termination": True,
+            },
+        )
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "run_comem_smoke.py",
+                "--baseline", "full",
+                "--stage0",
+                "--tasks", "analyst-forecast-extract-L3-018",
+                "--upstream-url", maas_url,
+                "--actor-model", "deepseek-v4-pro",
+                "--api-key-env", "MAAS_API_KEY",
+                "--run-dir", str(run_dir),
+            ],
+        )
+        assert run_comem_smoke.main() == 0
+        summary = json.loads((run_dir / "summary.json").read_text(encoding="utf-8"))
+        assert summary["config"]["upstream_url"] == maas_url
+        assert summary["config"]["actor_model"] == "deepseek-v4-pro"
+        assert summary["config"]["api_key_env"] == "MAAS_API_KEY"
+
+        monkeypatch.setattr(
+            "sys.argv",
+            [
+                "run_comem_smoke.py",
+                "--baseline", "full",
+                "--upstream-url", "http://example.com/v1/chat/completions",
+                "--run-dir", str(tmp_path / "bad-url"),
+            ],
+        )
+        with pytest.raises(SystemExit) as excinfo:
+            run_comem_smoke.main()
+        assert excinfo.value.code == 2
+

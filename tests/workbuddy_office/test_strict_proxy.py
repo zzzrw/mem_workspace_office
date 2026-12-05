@@ -663,3 +663,205 @@ def test_proxy_logs_tools_schema_hash_without_run_root(tmp_path, monkeypatch):
     row = json.loads(trajectory_path.read_text(encoding="utf-8").splitlines()[0])
     assert row["finish_reason"] == "stop"
     assert isinstance(row["tools_schema_hash"], str) and len(row["tools_schema_hash"]) == 64
+
+
+@pytest.mark.parametrize(
+    ("env_url", "expected_url"),
+    [
+        (None, "https://api.deepseek.com/beta/chat/completions"),
+        ("", "https://api.deepseek.com/beta/chat/completions"),
+        (
+            "https://llm-8i21v60ctya6ew8d.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+            "https://llm-8i21v60ctya6ew8d.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+        ),
+        ("http://127.0.0.1:9999/v1/chat/completions", "http://127.0.0.1:9999/v1/chat/completions"),
+        ("http://localhost:9999/v1/chat/completions", "http://localhost:9999/v1/chat/completions"),
+    ],
+)
+def test_upstream_url_accepts_https_and_loopback_and_defaults(monkeypatch, env_url, expected_url):
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    if env_url is None:
+        monkeypatch.delenv("WB_OFFICE_UPSTREAM_URL", raising=False)
+    else:
+        monkeypatch.setenv("WB_OFFICE_UPSTREAM_URL", env_url)
+    monkeypatch.delenv("WB_OFFICE_RUN_ROOT", raising=False)
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "url-route")
+    monkeypatch.setenv("WB_OFFICE_ROUTE", "office-strict")
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: None)
+    seen_urls: list[str] = []
+
+    class CaptureUrlActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, *, json, headers):
+            seen_urls.append(url)
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"},
+            }]})
+
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: CaptureUrlActor())
+    tools = [{"type": "function", "function": {
+        "name": name,
+        "parameters": {"type": "object", "properties": {},
+                       "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    resp = _post(
+        "/v1/chat/completions",
+        json={"model": "office-strict", "tools": tools, "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": "Bearer url-route"},
+    )
+    assert resp.status_code == 200
+    assert seen_urls == [expected_url]
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "   ",
+        "http://example.com/v1/chat/completions",
+        "http://127.0.0.1.evil.com/v1/chat/completions",
+        "http://localhost@evil.com/v1/chat/completions",
+        "https://user:pass@api.example.com/v1/chat/completions",
+        "https://api.example.com:notaport/v1/chat/completions",
+        "https://api.example.com:99999/v1/chat/completions",
+        "https://api.example.com/v1 chat/completions",
+        "https:///no-host",
+        "file:///etc/passwd",
+    ],
+)
+def test_upstream_url_rejects_invalid_or_insecure_urls(tmp_path, monkeypatch, bad_url):
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    audit_path = tmp_path / "strict-audit.jsonl"
+    monkeypatch.delenv("WB_OFFICE_RUN_ROOT", raising=False)
+    monkeypatch.setenv("WB_OFFICE_STRICT_AUDIT", str(audit_path))
+    monkeypatch.setenv("WB_OFFICE_UPSTREAM_URL", bad_url)
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "bad-url-route")
+    monkeypatch.setenv("WB_OFFICE_ROUTE", "office-strict")
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: None)
+    called = False
+
+    class NeverCalledActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, url, *, json, headers):
+            nonlocal called
+            called = True
+            raise AssertionError("upstream must not be called for invalid URL")
+
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: NeverCalledActor())
+    tools = [{"type": "function", "function": {
+        "name": name,
+        "parameters": {"type": "object", "properties": {},
+                       "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    resp = _post(
+        "/v1/chat/completions",
+        json={"model": "office-strict", "tools": tools, "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": "Bearer bad-url-route"},
+    )
+    assert resp.status_code == 503
+    assert not called
+    audit_row = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert audit_row == {"status": "upstream_config_error", "error_type": "ValueError"}
+
+
+@pytest.mark.parametrize(
+    ("usage", "expected_hit", "expected_miss"),
+    [
+        (
+            {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 750}},
+            750,
+            250,
+        ),
+        (
+            {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 0}},
+            0,
+            1000,
+        ),
+        (
+            {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": 1200}},
+            1200,
+            0,
+        ),
+        (
+            {
+                "prompt_tokens": 1000,
+                "completion_tokens": 50,
+                "prompt_cache_hit_tokens": 400,
+                "prompt_cache_miss_tokens": 600,
+                "prompt_tokens_details": {"cached_tokens": 999},
+            },
+            400,
+            600,
+        ),
+        (
+            {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": True}},
+            None,
+            None,
+        ),
+        (
+            {"prompt_tokens": 1000, "completion_tokens": 50, "prompt_tokens_details": {"cached_tokens": -5}},
+            None,
+            None,
+        ),
+    ],
+)
+def test_cache_usage_normalizes_openai_prompt_tokens_details(
+    tmp_path, monkeypatch, usage, expected_hit, expected_miss,
+):
+    from mem_demo.benchmarks.workbuddy_office import strict_proxy
+
+    audit_path = tmp_path / "strict-audit.jsonl"
+    monkeypatch.delenv("WB_OFFICE_RUN_ROOT", raising=False)
+    monkeypatch.delenv("WB_OFFICE_UPSTREAM_URL", raising=False)
+    monkeypatch.setenv("WB_OFFICE_STRICT_AUDIT", str(audit_path))
+    monkeypatch.setenv("WB_OFFICE_ROUTE_TOKEN", "cache-usage-route")
+    monkeypatch.setenv("WB_OFFICE_ROUTE", "office-strict")
+    monkeypatch.setenv("WB_BENCH_SUBSET", "office")
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-key")
+    monkeypatch.setattr(strict_proxy, "_memory_middleware", lambda _token: None)
+
+    class UsageActor:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            return None
+
+        async def post(self, _url, *, json, headers):
+            return httpx.Response(200, json={
+                "choices": [{
+                    "finish_reason": "stop", "message": {"role": "assistant", "content": "ok"},
+                }],
+                "usage": usage,
+            })
+
+    monkeypatch.setattr(strict_proxy.httpx, "AsyncClient", lambda **_kwargs: UsageActor())
+    tools = [{"type": "function", "function": {
+        "name": name,
+        "parameters": {"type": "object", "properties": {},
+                       "required": [], "additionalProperties": False},
+    }} for name in sorted(ALLOWED_TOOLS)]
+    resp = _post(
+        "/v1/chat/completions",
+        json={"model": "office-strict", "tools": tools, "messages": [{"role": "user", "content": "hi"}]},
+        headers={"Authorization": "Bearer cache-usage-route"},
+    )
+    assert resp.status_code == 200
+    audit_row = json.loads(audit_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert audit_row.get("prompt_cache_hit_tokens") == expected_hit
+    assert audit_row.get("prompt_cache_miss_tokens") == expected_miss

@@ -10,6 +10,7 @@ import argparse
 import json
 import math
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -18,6 +19,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import yaml
@@ -48,6 +50,38 @@ TASK = "analyst-forecast-extract-L3-018"
 IMAGE = "workbuddy-office/cbc-2.109.3:20261128-031958-cef39f57"
 PYTHON = office_python()
 KEY_FILE = REPO / "configs/credentials.local.json"
+DEFAULT_API_KEY_ENV = "DEEPSEEK_API_KEY"
+DEFAULT_ACTOR_MODEL = "deepseek-chat"
+DEFAULT_UPSTREAM_URL = "https://api.deepseek.com/beta/chat/completions"
+_API_KEY_ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_upstream_url(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("upstream URL must not contain embedded credentials")
+    try:
+        _ = parsed.port
+    except ValueError:
+        raise ValueError("upstream URL has invalid port") from None
+    if parsed.scheme == "https" and bool(parsed.hostname):
+        return url
+    if parsed.scheme == "http" and parsed.hostname in {"127.0.0.1", "localhost"}:
+        return url
+    raise ValueError("upstream URL must use https:// with a host or loopback http://")
+
+
+def _resolve_upstream_settings(env: dict[str, str] | None = None) -> tuple[str, str, str]:
+    """Resolve (api_key_env, actor_model, upstream_url) from environment with safe defaults."""
+    source = os.environ if env is None else env
+    api_key_env = (source.get("WB_OFFICE_API_KEY_ENV") or "").strip() or DEFAULT_API_KEY_ENV
+    if not _API_KEY_ENV_RE.fullmatch(api_key_env):
+        raise ValueError("WB_OFFICE_API_KEY_ENV must match ^[A-Za-z_][A-Za-z0-9_]*$")
+    actor_model = (source.get("WB_OFFICE_DEEPSEEK_MODEL") or "").strip() or DEFAULT_ACTOR_MODEL
+    upstream_url = _validate_upstream_url(
+        (source.get("WB_OFFICE_UPSTREAM_URL") or "").strip() or DEFAULT_UPSTREAM_URL
+    )
+    return api_key_env, actor_model, upstream_url
 
 
 def _run(command: list[str], *, env: dict[str, str], log: Path) -> None:
@@ -380,9 +414,10 @@ def main() -> int:
         raise RuntimeError("task is not in the canonical Office dataset")
     target = selected[0]
     category = target.task_config["metadata"]["category"]
-    key = resolve_credential("DEEPSEEK_API_KEY", load_credentials(KEY_FILE))
+    api_key_env, actor_model, upstream_url = _resolve_upstream_settings()
+    key = resolve_credential(api_key_env, load_credentials(KEY_FILE))
     if not isinstance(key, str) or not key.strip():
-        raise RuntimeError("authorized DeepSeek credential unavailable")
+        raise RuntimeError(f"authorized credential unavailable for {api_key_env}")
     run_id = "strict-single-" + secrets.token_hex(8)
     root = args.output or REPO / "runs" / f"workbuddy-office-{run_id}"
     if args.output:
@@ -394,9 +429,15 @@ def main() -> int:
     port = _port()
     token = secrets.token_urlsafe(48)
     image = IMAGE
+    endpoint_label = (
+        "DeepSeek /beta strict"
+        if upstream_url == DEFAULT_UPSTREAM_URL
+        else "OpenAI-compatible strict"
+    )
     (root / "run-metadata.json").write_text(json.dumps({
         "run_id": run_id, "task_id": task_id, "category": category,
-        "image": image, "bridge_port": port, "endpoint": "DeepSeek /beta strict",
+        "image": image, "bridge_port": port, "endpoint": endpoint_label,
+        "actor_model": actor_model, "upstream_url": upstream_url, "api_key_env": api_key_env,
         "agent_timeout_sec": args.agent_timeout_sec,
         "agent_timeout_multiplier": 1.0,
     }, indent=2) + "\n")
@@ -412,6 +453,8 @@ def main() -> int:
     env["WB_OFFICE_RUN_ROOT"] = str(root)
     env["WB_OFFICE_HARNESS_IMAGE"] = image
     bridge_env = {**env, "DEEPSEEK_API_KEY": key, "WB_OFFICE_ROUTE": "office-strict",
+                  "WB_OFFICE_DEEPSEEK_MODEL": actor_model,
+                  "WB_OFFICE_UPSTREAM_URL": upstream_url,
                   "WB_OFFICE_ROUTE_TOKEN": token,
                   "WB_OFFICE_RUN_ID": run_id, "WB_OFFICE_TASK_ID": task_id,
                   "WB_OFFICE_ATTEMPT_ID": "1", "WB_OFFICE_SESSION_ID": run_id,
@@ -438,6 +481,7 @@ def main() -> int:
     trial_started = time.monotonic()
     result: dict = {"run_root": str(root), "suite": "office", "task_id": task_id, "category": category,
                     "condition": result_condition, "baseline": args.baseline,
+                    "actor_model": actor_model, "upstream_url": upstream_url, "api_key_env": api_key_env,
                     "agent_timeout_sec": args.agent_timeout_sec,
                     "agent_timeout_multiplier": 1.0}
     try:
