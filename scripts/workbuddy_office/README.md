@@ -39,8 +39,15 @@ WB_OFFICE_COMEM_MAX_TOKENS=8192 \
 
 该命令是已用于诊断的示例。正式评测显式指定选定的摘要预算和 Actor 轮次上限，方便复现。回环 CoMem 当前无服务端鉴权，命令里 `local` 只是客户端占位。任务结束后停止自己启动的 CoMem 服务，并检查 GPU、本人进程和该试验的 Docker 资源。保留已生成的运行目录。
 
+设置 `WB_OFFICE_COMEM_PROMPT_VERSION=office-task-state` 可运行「任务状态交接」提示词。默认版本是 `comem-compressor-prompt-v5`，轨迹和评分报告会记录实际版本。
+
+使用 vLLM 时，设置 `WB_OFFICE_COMEM_REPETITION_DETECTION=1` 可启用摘要解码的重复检测。当前配置检测长度 1 到 64 token 的模式连续重复 8 次。摘要以 `length`、`repetition`、`abort` 等异常原因结束时会被拒收，原文保留到下一次成功压缩。
+
+设置 `WB_OFFICE_ACTOR_FINISH_GUIDANCE=1` 可启用 Office Actor 收尾提示。连续三次相同工具调用得到相同结果时，Actor 会收到一次复核提醒。工具结果或任务要求变化后可以再次触发。轨迹记录是否触发，官方评分仍依据实际产物。
+
 ## 50 题与结果核对
 
+- 单卡两路 smoke 让两个独立单题控制器共用一个 vLLM 端口。双卡 smoke 每卡运行一个模型副本，各用独立的端口和容器名。最近两题复测通过控制器设置了每题 600 秒的墙钟上限，`--max-turns` 单独限制 CBC 轮次。复测配置、排队指标和清理结果见[交接页](../../docs/experiment-handoff.md#摘要复测)。
 - `run_office_queue --dry-run` 可核对现有 Office 顺序队列的 50 个任务 ID。当前队列选择默认 full context，CoMem 批跑入口的状态见[当前交接](../../docs/experiment-handoff.md)。
 - 每题查看 `report.json` 的评分、strict 审计和 Docker 清理。进一步定位用 `strict-audit.jsonl`、`trial-trajectory.jsonl`、`docker-lifecycle.jsonl` 和工作簿等原始产物。运行中断和模型调用失败分别记录，避免把只有 gate 输出的目录计作已评分。
 - `smoke_lifecycle.py` 是无模型的 Harbor/Docker 探针，可以核对启动、执行和清理。用模块方式运行，参数可通过 `-m scripts.workbuddy_office.smoke_lifecycle --help` 查询。真实得分用单题入口验证。
