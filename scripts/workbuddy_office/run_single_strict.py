@@ -388,6 +388,7 @@ def main() -> int:
     parser.add_argument("--acon-hist-threshold", type=int, default=16000)
     parser.add_argument("--acon-keep-recent", type=int, default=2)
     parser.add_argument("--acm-soft-hint-turns", type=int, default=6)
+    parser.add_argument("--acm-keep-recent", type=int, default=0)
     parser.add_argument("--acm-max-virtual-rounds", type=int, default=4)
     parser.add_argument("--max-turns", type=int)
     parser.add_argument("--agent-timeout-sec", type=float, default=600.0)
@@ -414,6 +415,8 @@ def main() -> int:
     elif args.baseline == "acm":
         if args.acm_soft_hint_turns < 0:
             parser.error("--acm-soft-hint-turns must be non-negative")
+        if args.acm_keep_recent < 0:
+            parser.error("--acm-keep-recent must be non-negative")
         if args.acm_max_virtual_rounds < 1:
             parser.error("--acm-max-virtual-rounds must be positive")
     if args.baseline in {"comem", "acon", "acm"}:
@@ -509,6 +512,7 @@ def main() -> int:
         bridge_env.update({"WB_OFFICE_MEMORY_MODE": "acm",
                            "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
                            "WB_OFFICE_ACM_SOFT_HINT_TURNS": str(args.acm_soft_hint_turns),
+                           "WB_OFFICE_ACM_KEEP_RECENT": str(args.acm_keep_recent),
                            "WB_OFFICE_ACM_MAX_VIRTUAL_ROUNDS": str(args.acm_max_virtual_rounds)})
         result_condition = None
     else:

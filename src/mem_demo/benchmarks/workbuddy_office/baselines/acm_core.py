@@ -254,12 +254,15 @@ class OfficeACMCore:
         context_llm: Any,
         archive_dir: Path | str | None = None,
         soft_hint_turns: int = 6,
+        keep_recent_turns: int = 0,
         max_virtual_rounds: int = 4,
         max_input_chars: int = 240_000,
         per_result_char_cap: int = 32_000,
     ) -> None:
         if type(soft_hint_turns) is not int or soft_hint_turns < 0:
             raise ValueError("ACM soft_hint_turns must be a non-negative integer")
+        if type(keep_recent_turns) is not int or keep_recent_turns < 0:
+            raise ValueError("ACM keep_recent_turns must be a non-negative integer")
         if type(max_virtual_rounds) is not int or max_virtual_rounds < 1:
             raise ValueError("ACM max_virtual_rounds must be a positive integer")
         if type(max_input_chars) is not int or max_input_chars < 1000:
@@ -271,6 +274,7 @@ class OfficeACMCore:
         self.context_llm = context_llm
         self.archive_dir = Path(archive_dir) if archive_dir is not None else None
         self.soft_hint_turns = soft_hint_turns
+        self.keep_recent_turns = keep_recent_turns
         self.max_virtual_rounds = max_virtual_rounds
         self.max_input_chars = max_input_chars
         self.per_result_char_cap = per_result_char_cap
@@ -432,15 +436,16 @@ class OfficeACMCore:
         else:
             messages.insert(0, {"role": "system", "content": _ACM_SYSTEM_GUIDANCE})
 
-        unarchived = len(self.transitions) - self.covered_turns
-        if self.soft_hint_turns > 0 and unarchived >= self.soft_hint_turns and not force_no_virtual:
+        archivable = max(0, len(self.transitions) - self.keep_recent_turns - self.covered_turns)
+        if self.soft_hint_turns > 0 and archivable >= self.soft_hint_turns and not force_no_virtual:
             messages.append({
                 "role": "user",
                 "content": (
-                    f"[Context Management Checkpoint] {unarchived} completed tool turns have accumulated "
-                    "since the last archive. Call `manage_context` alone NOW before your next workspace "
-                    "tool call to compact and archive older turns (raw turns are saved losslessly and "
-                    "remain searchable via `query_memory`)."
+                    f"[Context Management Checkpoint] {archivable} archivable completed tool turns have accumulated "
+                    "since the last archive. If you still have substantial work remaining, call `manage_context` "
+                    "alone NOW before your next workspace tool call to compact and archive older turns (raw turns "
+                    "are saved losslessly and remain searchable via `query_memory`). If you are ready to give your "
+                    "final answer now, finish directly without archiving."
                 ),
             })
         if force_no_virtual:
@@ -468,7 +473,10 @@ class OfficeACMCore:
         spans: list[tuple[int, int]],
         sequence: int,
     ) -> tuple[str, dict[str, Any]]:
-        target_cover = min(len(self.transitions), len(spans))
+        target_cover = max(
+            self.covered_turns,
+            min(len(self.transitions), len(spans)) - self.keep_recent_turns,
+        )
         if target_cover <= self.covered_turns:
             msg = "No new completed tool turns to archive since the last manage_context call."
             return msg, {"tool": "manage_context", "status": "noop", "message": msg}
@@ -788,6 +796,7 @@ class OfficeACMCore:
             "execution_mode": "synchronous",
             "projection_policy": "acm_agentic_virtual_tools",
             "soft_hint_turns": self.soft_hint_turns,
+            "keep_recent_turns": self.keep_recent_turns,
             "max_virtual_rounds": self.max_virtual_rounds,
             "completed_steps": len(self.transitions),
             "compression_count": self.compression_count,

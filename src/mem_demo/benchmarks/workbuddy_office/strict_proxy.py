@@ -544,6 +544,7 @@ def _acm_core(identity: TrialIdentity):
     disable_thinking = _memory_disable_thinking_default_true()
     temperature = float(os.environ.get("WB_OFFICE_MEMORY_TEMPERATURE", "0.0"))
     soft_hint_turns = int(os.environ.get("WB_OFFICE_ACM_SOFT_HINT_TURNS", "6"))
+    keep_recent_turns = int(os.environ.get("WB_OFFICE_ACM_KEEP_RECENT", "0"))
     max_virtual_rounds = int(os.environ.get("WB_OFFICE_ACM_MAX_VIRTUAL_ROUNDS", "4"))
     run_root = os.environ.get("WB_OFFICE_RUN_ROOT")
     archive_dir = (Path(run_root) / "acm_archives") if run_root else None
@@ -560,6 +561,7 @@ def _acm_core(identity: TrialIdentity):
         context_llm=context_llm,
         archive_dir=archive_dir,
         soft_hint_turns=soft_hint_turns,
+        keep_recent_turns=keep_recent_turns,
         max_virtual_rounds=max_virtual_rounds,
     )
 

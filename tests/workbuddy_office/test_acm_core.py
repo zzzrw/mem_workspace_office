@@ -515,7 +515,7 @@ def test_acm_soft_hint_turns_trigger_and_suppression():
     msgs2, seq2 = _advance_confirmed(core2, ident, 2)
     up2 = {"tools": _cbc_base_tools(), "messages": deepcopy(msgs2)}
     core2.augment_upstream_request(up2, force_no_virtual=False)
-    assert "2 completed tool turns have accumulated" in up2["messages"][-1]["content"]
+    assert "2 archivable completed tool turns have accumulated" in up2["messages"][-1]["content"]
 
     # force_no_virtual=True suppresses soft hint and appends forced instruction.
     up2_forced = {"tools": _cbc_base_tools(), "messages": deepcopy(msgs2)}
@@ -554,6 +554,7 @@ def test_acm_metrics_and_trajectory_events(tmp_path, monkeypatch):
         "execution_mode": "synchronous",
         "projection_policy": "acm_agentic_virtual_tools",
         "soft_hint_turns": 6,
+        "keep_recent_turns": 0,
         "max_virtual_rounds": 4,
         "completed_steps": 2,
         "compression_count": 1,
@@ -589,6 +590,10 @@ def test_acm_validation_and_cbc_history_guards():
     llm = _FakeContextLLM()
     with pytest.raises(ValueError, match="soft_hint_turns"):
         OfficeACMCore(task=_task(), context_llm=llm, soft_hint_turns=-1)
+    with pytest.raises(ValueError, match="keep_recent_turns"):
+        OfficeACMCore(task=_task(), context_llm=llm, keep_recent_turns=-1)
+    with pytest.raises(ValueError, match="keep_recent_turns"):
+        OfficeACMCore(task=_task(), context_llm=llm, keep_recent_turns=True)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="max_virtual_rounds"):
         OfficeACMCore(task=_task(), context_llm=llm, max_virtual_rounds=0)
     with pytest.raises(ValueError, match="max_input_chars"):
@@ -607,3 +612,48 @@ def test_acm_validation_and_cbc_history_guards():
     tampered[3]["content"] = "tampered-output"
     with pytest.raises(ValueError, match="changed at turn 1"):
         core.observe(ident, {"messages": tampered}, request_hash="ht", sequence=seq + 1, previous_context="")
+
+
+def test_acm_keep_recent_turns_archival_and_checkpoint_threshold(tmp_path):
+    llm = _FakeContextLLM()
+    core = OfficeACMCore(
+        task=_task(),
+        context_llm=llm,
+        archive_dir=tmp_path / "archives",
+        soft_hint_turns=2,
+        keep_recent_turns=2,
+    )
+    ident = _identity()
+
+    # 3 confirmed turns with keep_recent_turns=2 => only 1 archivable turn (< soft_hint_turns=2)
+    msgs3, seq3 = _advance_confirmed(core, ident, 3)
+    up3 = {"tools": _cbc_base_tools(), "messages": deepcopy(msgs3)}
+    core.augment_upstream_request(up3, force_no_virtual=False)
+    assert not any("completed tool turns have accumulated" in m["content"] for m in up3["messages"])
+
+    # Advance 1 more turn (idx=5) so turn 4 is confirmed => 2 archivable turns (>= soft_hint_turns=2)
+    msgs4 = msgs3 + _cbc_tool_turn(5, "result-5")
+    seq4 = seq3 + 1
+    core.observe(ident, {"messages": msgs4}, request_hash=f"req-{seq4}", sequence=seq4, previous_context="")
+    up4 = {"tools": _cbc_base_tools(), "messages": deepcopy(msgs4)}
+    core.augment_upstream_request(up4, force_no_virtual=False)
+    assert "2 archivable completed tool turns have accumulated" in up4["messages"][-1]["content"]
+
+    records = core.execute_virtual_tool_calls([_virtual_call("mc1", "manage_context", {})], msgs4, sequence=seq4)
+    assert records[0]["status"] == "ok"
+    assert core.covered_turns == 2
+    assert core.archives[1]["start_step"] == 1
+    assert core.archives[1]["end_step"] == 2
+    assert core.metrics()["keep_recent_turns"] == 2
+
+    projected = core.project_request({"messages": msgs4}, sequence=seq4)
+    assert any("<acm_memory_summaries>" in m.get("content", "") for m in projected["messages"])
+    # Steps 3, 4 (recent=2) plus pending turn 5 remain verbatim in projected messages.
+    joined = "\n".join(str(m.get("content", "")) for m in projected["messages"])
+    assert "result-3" in joined and "result-4" in joined and "result-5" in joined
+    assert "result-1" not in joined and "result-2" not in joined
+
+    # Repeating manage_context immediately is a safe noop because archivable == 0.
+    noop_records = core.execute_virtual_tool_calls([_virtual_call("mc2", "manage_context", {})], msgs4, sequence=seq4)
+    assert noop_records[0]["status"] == "noop"
+    assert core.covered_turns == 2
