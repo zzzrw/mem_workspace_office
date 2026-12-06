@@ -1,8 +1,10 @@
 # WorkBuddy Office Train-Free Baselines 交接文档
 
-更新于 2026-12-07。分支 `feat/train-free-baselines`，开发工作树 `/home/zrw/mem_workspace_office/.worktrees/train-free-baselines`（主工作区保持未改动）。已完成三种 train-free baseline（`obs_masking`、`acon`、`acm`）的工程接入、代理集成、`dev-regression`（4 题）配对对照及两轮参数调优，并冻结推荐配置 `v1`。`val-closed-loop`（4 题）与 `test-sealed`（28 题）均未触碰；临时 vLLM 容器已清理，GPU 已释放。
+更新于 2026-12-07。分支 `feat/train-free-baselines`，开发工作树 `/home/zrw/mem_workspace_office/.worktrees/train-free-baselines`（主工作区保持未改动）。已完成三种 train-free baseline（`obs_masking`、`acon`、`acm`）的工程接入、代理集成、`dev-regression`（4 题）调优与冻结配置 `v1`、正式运行前 Codex 审计与 P0/P1 修复，以及 **全量 50 题 × 4 组（200/200 trials，100% 通过严格审计与清理校验）** 的配对评测。结果已完整归档至 `/data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/`，临时 vLLM 容器与暂存目录已全部清理，GPU 4 已释放。
 
+- **全量 50 题最终汇总（`/data3`）**：[summary.json](file:///data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/summary.json) · [comparison.md](file:///data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/comparison.md)
 - 冻结配置：[configs/trainfree_baselines_office_v1.json](../configs/trainfree_baselines_office_v1.json)
+- Codex 运行前审计报告：[codex-audit-pre-full50.md](../runs/codex-audit-pre-full50.md)
 - `dev-regression` 原始汇总：[summary.json](../runs/dev-regression-trainfree-20261206-230506/summary.json) · [comparison.md](../runs/dev-regression-trainfree-20261206-230506/comparison.md)
 - 单题冒烟归档：[smoke summary.json](../runs/trainfree-baselines-smoke-20261206-220332/summary.json)
 - 运行手册：[scripts/workbuddy_office/README.md](../scripts/workbuddy_office/README.md#train-free-baselineobs_masking--acon--acm)
@@ -55,7 +57,42 @@
 
 ---
 
-## 4. 恢复会话后的常用命令与下一步
+## 4. 全量 50 题（200/200 trials）正式配对评测结果
+
+- **归档路径**：`/data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/`（[summary.json](file:///data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/summary.json) · [comparison.md](file:///data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/comparison.md)）
+- **运行前审计与修复**：
+  - 提交 `3db8891` 补全峰值上下文（`max_prompt_tokens` / `mean_prompt_tokens_per_call`）、`by_category`、临时 `harness-rootfs.tar` / `.workspace/tmp/staged/` 清理、跨盘 `--archive-dir` 与 `--merge-summaries`。
+  - Codex 只读审计（[codex-audit-pre-full50.md](../runs/codex-audit-pre-full50.md)）指出 1 个 P0 与 5 个 P1 工程缺陷，全部在提交 `0a17224` 修复并通过 `232 passed, 1 skipped`（含 `test_stage0_runners.py`）：禁止重叠 staging/archive 根目录、禁止无 `--resume` 覆盖已有归档、原子跨盘归档与 `.archive-complete.json` 校验、超时先发 `SIGTERM` 留 90s 优雅清理、ACM 内部虚拟轮次不误计入 `hit_max_turns`、未过审分数不计入均值。
+  - 首轮 200 题中个别长思考题撞到 `strict_proxy.py` 硬编码的 `120s` 非流式上游 `ReadTimeout`，在提交 `02acf03` 改为 `WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS`（多题评测默认 `300s`）并仅对超时失败题 `--resume` 补齐；全部 200/200 题均使用同一 `deepseek-v4.1-flash`（MAAS）端点，未发生跨端点混用，`200/200` 通过 `strict_audit` 与 `docker.cleanup_passed`，0 记忆故障。
+
+### 4.1 全量 50 题主表（同预算：`max-turns=60`, `agent-timeout-sec=600`, `WB_OFFICE_ACTOR_FINISH_GUIDANCE=0`）
+
+| 组别 | Baseline | Passed / Scored | Normal 收尾 | Mean Reward | Actor Calls | Prompt Tokens | Completion Tokens | Cache Hit | Eff. Cost Units | Peak Ctx (Max / Mean) | 压缩题数 / 次数 | Mem Tokens (P / C) | Mem 耗时 | 总墙钟 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **`full`** (`G0`) | `full` | **50 / 50** | **50 / 50** | **0.84279** | **824** | 36,809,149 | 1,292,666 | **93.5%** | 5,827,491.4 | 142,234 / 58,203 | 0 / 0 | 0 / 0 | 0.0s | **8,634.9s** |
+| **`obs_masking_m6`** | `obs_masking` | **50 / 50** | 42 / 50 | 0.72236 | 1,344 | 49,972,852 | 1,381,388 | 68.0% | 19,380,916.0 | **100,968** / 50,138 | 45 / 950 | 0 / 0 | 0.0s | 10,150.7s |
+| **`acon_o16k_h48k_r4`** | `acon` (`ACON-init`) | **50 / 50** | 43 / 50 | **0.81135** | 1,102 | 34,532,523 | 1,464,901 | 85.8% | 7,874,091.0 | 102,057 / **49,009** | 27 / 96 *(20 obs + 76 hist)* | 4,383,772 / 222,247 | 2,421.0s | 12,422.8s |
+| **`acm_h8_r2`** | `acm` (train-free) | **50 / 50** | 46 / 50 | 0.77543 | 877 | **27,986,966** | **1,198,607** | **89.8%** | **5,369,174.0** | 112,061 / 50,722 | 12 / 36 *(36 archive, 0 query)* | 880,113 / 43,857 | 525.6s | 9,761.7s |
+
+### 4.2 分集与分类拆分（去除 4 道调参题的 Held-out 46 题 & `test-sealed` 28 题 & `val-closed-loop` 4 题）
+
+| 组别 | Held-out 46 Mean Reward (Normal / Hit / Eff. Cost) | `test-sealed` 28 Mean Reward (Normal / Hit / Eff. Cost) | `val-closed-loop` 4 Mean Reward | `data-file-ops` (24) | `doc-ops` (17) | `automation-workdir` (9) |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| **`full`** | **0.83253** (46/46 · 93.6% · 5.50M) | **0.84896** (28/28 · 92.9% · 2.97M) | 0.88200 | **0.84447** | **0.82968** | **0.86310** |
+| **`obs_masking_m6`** | 0.70288 (38/46 · 68.6% · 18.24M) | 0.70774 (22/28 · 67.7% · 9.56M) | 0.89267 | 0.74143 | 0.70276 | 0.70851 |
+| **`acon_o16k_h48k_r4`** | **0.80129** (39/46 · 85.5% · 7.56M) | **0.81582** (25/28 · 85.3% · 4.33M) | 0.86660 | **0.83861** | 0.77236 | 0.81229 |
+| **`acm_h8_r2`** | 0.76759 (42/46 · 89.7% · **5.03M**) | 0.78184 (26/28 · 89.1% · **2.87M**) | **0.89843** | 0.76169 | 0.77107 | **0.82030** |
+
+### 4.3 关键机理洞察
+1. **排序在所有子集完全一致**：无论 All-50、Held-out 46 还是 `test-sealed` 28，均分均为 `full > acon (ACON-init) > acm (train-free) > obs_masking_m6`。
+2. **三类典型超限根因**：
+   - `obs_masking_m6`（8 题打满 60 轮）：掩码丢细节触发大量重读（总调用由 824 膨至 1,344），且每步改写前缀导致 KV Cache 跌至 `68.0%`、有效成本高达 `full` 的 **3.33×**；
+   - `acon_o16k_h48k_r4`（3 题打满 60 轮 + 4 题撞 600s 超时）：在 `data-file-ops` 保分最好（`0.83861` 几乎追平 `full` 的 `0.84447`），但同步 4B 摘要耗时累计 `2,421s`，个别题因 4B 拒收空转（如 `L5-036` 拒收 14 次、耗 `327s`）挤占 600s 墙钟预算；
+   - `acm_h8_r2`（3 题打满 60 轮 + 1 题撞 600s 超时）：总 Prompt Tokens 最低（`-24.0%`）、有效输入成本最低（`-7.9%`），在 12 道长题主动触发 36 次 `manage_context` 归档；但冻结闭源 Actor 未经后训练且磁盘原始文件可直接 `Read`，全程 `query_memory` 触发 **0 次**，在精确核对类题上重读返工拖慢进度。
+
+---
+
+## 5. 常用复现命令与运维说明
 
 以下均在 worktree 根目录 `/home/zrw/mem_workspace_office/.worktrees/train-free-baselines` 执行。
 
