@@ -78,7 +78,7 @@ PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
   --host 127.0.0.1 --port 6006
 ```
 
-训练版和 G4 的闭环比较应在权重冻结后进行，使用同一 vLLM 服务和 WorkBuddy 官方评分器。当前训练入口的组大小上限是 4。 [入口参数](train_comem_grpo.py) · [TensorBoard 导出](comem_grpo_tensorboard.py) · [配对评测的方法与结果](../../docs/experiment-handoff.md#grpo-小规模验证)
+训练版和基线的闭环比较应在权重冻结后进行，使用同一 vLLM 服务和 WorkBuddy 官方评分器。现训练入口已支持 `G=2..16`、多前缀梯度累积（`--prompts-per-step`）、并发 Actor 评分（`--actor-workers`），以及 `--auto-gpus` 多卡解耦训练（优先 4 卡：2 卡 vLLM rollout 实时热加载 LoRA + 2 卡 PyTorch DDP 训练；空闲不足 4 卡时自动降级为 2 卡 `1+1`）。 [入口参数](train_comem_grpo.py) · [多卡解耦实现](comem_grpo_vllm.py) · [TensorBoard 导出](comem_grpo_tensorboard.py) · [配对评测的方法与结果](../../docs/experiment-handoff.md#grpo-小规模验证)
 
 ## 50 题与结果核对
 

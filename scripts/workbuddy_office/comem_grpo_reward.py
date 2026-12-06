@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache
 from importlib.util import module_from_spec, spec_from_file_location
 import json
 import re
+import threading
 import time
 from pathlib import Path
 from types import ModuleType
@@ -78,8 +80,18 @@ def _load_source(source: dict[str, Any]) -> dict[str, Any]:
     return bundle
 
 
-def load_office_examples(path: Path) -> list[dict[str, Any]]:
+def load_office_examples(
+    path: Path,
+    *,
+    require_actor_model: str | None = None,
+) -> list[dict[str, Any]]:
     """Select exact Stage 2 training prompts from admitted, same-Actor Stage 1 traces."""
+    if require_actor_model is not None:
+        if not isinstance(require_actor_model, str) or not require_actor_model.strip():
+            raise ValueError("require_actor_model must be a non-empty string")
+        expected_actor = (require_actor_model.strip(), DEFAULT_MAAS_URL, DEFAULT_API_KEY_ENV)
+    else:
+        expected_actor = FROZEN_ACTOR
     root = path.parent if path.name == "sft_train.jsonl" else path
     provenance = json.loads((root / "provenance.json").read_text(encoding="utf-8"))
     if provenance.get("schema_version") != "comem-sft-provenance-v1":
@@ -119,7 +131,7 @@ def load_office_examples(path: Path) -> list[dict[str, Any]]:
         if digest not in loaded_sources:
             loaded_sources[digest] = _load_source(source)
         bundle = loaded_sources[digest]
-        if bundle["actor_config"] != FROZEN_ACTOR:
+        if bundle["actor_config"] != expected_actor:
             continue
 
         boundary = boundaries[example_id]
@@ -194,6 +206,8 @@ def build_office_reward(
     reward_scheme: str = "binary",
     actor_retries: int = 0,
     actor_temperature: float | None = None,
+    max_workers: int = 1,
+    require_actor_model: str | None = None,
     on_audit: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[..., list[float]]:
     """Score match against the archived next action, without running its tools."""
@@ -205,6 +219,15 @@ def build_office_reward(
         if isinstance(actor_temperature, bool) or not isinstance(actor_temperature, (int, float)) or actor_temperature < 0:
             raise ValueError("Office Actor temperature must be a non-negative number")
         actor_temperature = float(actor_temperature)
+    if isinstance(max_workers, bool) or not isinstance(max_workers, int) or max_workers < 1:
+        raise ValueError("Office reward max_workers must be a positive integer")
+    if require_actor_model is not None:
+        if not isinstance(require_actor_model, str) or not require_actor_model.strip():
+            raise ValueError("require_actor_model must be a non-empty string")
+        if require_actor_model.strip() != FROZEN_ACTOR_MODEL:
+            raise ValueError(
+                f"Office reward requires frozen Actor {FROZEN_ACTOR_MODEL!r}, got {require_actor_model!r}"
+            )
     scorer = _load_official_scorer() if reward_scheme != "binary" else None
     by_example_id = {row["example_id"]: row for row in examples}
     if not by_example_id or len(by_example_id) != len(examples):
@@ -218,11 +241,107 @@ def build_office_reward(
     output_dir.mkdir(parents=True, exist_ok=True)
     audit_path = output_dir / "office_rewards.jsonl"
     request_count = 0
+    state_lock = threading.Lock()
 
     def log_audit(record: dict[str, Any]) -> None:
         _append_audit(audit_path, record)
         if on_audit is not None:
             on_audit(record)
+
+    def _prepare_item(raw: Any, sample_id: str, stopped: bool) -> dict[str, Any]:
+        row = by_example_id[sample_id]
+        if not isinstance(raw, str):
+            raise TypeError("Office reward expects text completions")
+        summary = _sanitize_summary_tail(raw)
+        audit = {key: row[key] for key in (
+            "example_id", "task_id", "source_trajectory_sha256", "prompt_sha256", "boundary_seq",
+            "covered_turns", "reference_finish_reason",
+        )}
+        audit.update(
+            candidate_sha256=sha256_text(summary),
+            actor_model=FROZEN_ACTOR_MODEL,
+            reward_scheme=reward_scheme,
+        )
+        if actor_temperature is not None:
+            audit["actor_temperature"] = actor_temperature
+        if not stopped or not summary or _SUMMARY_FRAME.search(summary):
+            reason = "length" if not stopped else "empty" if not summary else "summary_frame"
+            return {
+                "rejected": True,
+                "reward": 0.0,
+                "audit": {**audit, "status": "rejected_summary", "reason": reason, "reward": 0.0},
+            }
+        projector = OfficeCoMemCore(
+            task=TaskSpec("workbuddy", "1.0", row["task_id"], row["instruction"]),
+            summarizer=None, include_covered_steps=True,
+        )
+        projector.summary = summary
+        projector.covered_turns = row["covered_turns"]
+        projected = projector.project_request({"messages": row["history"]})
+        payload = prepare_request({**projected, "model": ROUTE, "tools": row["tools"]}, ROUTE)
+        payload["model"] = FROZEN_ACTOR_MODEL
+        if actor_temperature is not None:
+            payload["temperature"] = actor_temperature
+        if payload["tools"] != row["tools"]:
+            raise ValueError("Archived Office tool schema changed during strict replay")
+        return {
+            "rejected": False,
+            "row": row,
+            "sample_id": sample_id,
+            "audit": audit,
+            "payload": payload,
+        }
+
+    def _execute_item(item: dict[str, Any], request_number: int) -> tuple[float | None, dict[str, Any], str | None]:
+        row = item["row"]
+        audit = dict(item["audit"])
+        started = time.monotonic()
+        try:
+            response = normalized_response(client.complete(item["payload"]))
+            choice = response["choices"][0]
+            flags = compare_actor_actions(
+                row["reference"], row["reference_finish_reason"], choice["message"], choice["finish_reason"],
+            )
+        except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+            reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            return None, {
+                **audit,
+                "status": "actor_error",
+                "request_number": request_number,
+                "reason": reason,
+                "actor_latency_ms": round((time.monotonic() - started) * 1000),
+            }, f"Frozen Actor failed for {item['sample_id']}: {reason}"
+
+        binary_reward = float(flags["action_match"])
+        reward = binary_reward
+        if scorer is not None:
+            reward, details = score_official_action(row["reference"], choice["message"])
+            audit.update(
+                official_reward=reward,
+                official_details=details,
+                reference_tool_calls=len(row["reference"].get("tool_calls") or []),
+                actor_tool_calls=len(choice["message"].get("tool_calls") or []),
+            )
+            if reward_scheme == "adapted":
+                reward, details = score_office_action(
+                    scorer, row["reference"], row["reference_finish_reason"],
+                    choice["message"], choice["finish_reason"],
+                )
+                audit["adapted_details"] = details
+        usage = response.get("usage") or {}
+        record = {
+            **audit,
+            "status": "scored",
+            "request_number": request_number,
+            "reward": reward,
+            "binary_reward": binary_reward,
+            "actor_finish_reason": choice["finish_reason"],
+            "actor_latency_ms": round((time.monotonic() - started) * 1000),
+            "actor_prompt_tokens": usage.get("prompt_tokens"),
+            "actor_completion_tokens": usage.get("completion_tokens"),
+            **{name: flags[name] for name in ("action_match", "mode_match", "tools_match", "path_match", "bash_match")},
+        }
+        return reward, record, None
 
     def office_action_consistency_reward(
         *,
@@ -233,82 +352,72 @@ def build_office_reward(
     ) -> list[float]:
         nonlocal request_count
         ended = completion_ended if completion_ended is not None else [True] * len(completions)
+        items = [
+            _prepare_item(raw, sample_id, stopped)
+            for raw, sample_id, stopped in zip(completions, example_id, ended, strict=True)
+        ]
+
+        if max_workers == 1:
+            rewards: list[float] = []
+            for item in items:
+                if item["rejected"]:
+                    with state_lock:
+                        log_audit(item["audit"])
+                    rewards.append(item["reward"])
+                    continue
+                with state_lock:
+                    if request_count >= max_requests:
+                        log_audit({**item["audit"], "status": "request_budget_exhausted"})
+                        raise RuntimeError(f"Office reward exhausted its {max_requests}-request budget")
+                    request_count += 1
+                    req_num = request_count
+                reward, record, error_msg = _execute_item(item, req_num)
+                with state_lock:
+                    log_audit(record)
+                if error_msg is not None:
+                    raise RuntimeError(error_msg) from None
+                rewards.append(float(reward))
+            return rewards
+
+        # Reserve request slots atomically in input order so concurrent workers never overshoot max_requests.
+        scheduled: list[tuple[int, dict[str, Any], int]] = []
+        budget_exhausted_idx: int | None = None
+        with state_lock:
+            for idx, item in enumerate(items):
+                if item["rejected"]:
+                    continue
+                if request_count >= max_requests:
+                    budget_exhausted_idx = idx
+                    break
+                request_count += 1
+                scheduled.append((idx, item, request_count))
+
+        results: dict[int, tuple[float | None, dict[str, Any], str | None]] = {}
+        if scheduled:
+            pool_workers = min(max_workers, len(scheduled))
+            with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+                future_map = {
+                    pool.submit(_execute_item, item, req_num): idx
+                    for idx, item, req_num in scheduled
+                }
+                for future, idx in future_map.items():
+                    results[idx] = future.result()
+
         rewards = []
-        for raw, sample_id, stopped in zip(completions, example_id, ended, strict=True):
-            row = by_example_id[sample_id]
-            if not isinstance(raw, str):
-                raise TypeError("Office reward expects text completions")
-            summary = _sanitize_summary_tail(raw)
-            audit = {key: row[key] for key in (
-                "example_id", "task_id", "source_trajectory_sha256", "prompt_sha256", "boundary_seq",
-                "covered_turns", "reference_finish_reason",
-            )}
-            audit.update(candidate_sha256=sha256_text(summary), actor_model=FROZEN_ACTOR_MODEL,
-                         reward_scheme=reward_scheme)
-            if actor_temperature is not None:
-                audit["actor_temperature"] = actor_temperature
-            if not stopped or not summary or _SUMMARY_FRAME.search(summary):
-                reason = "length" if not stopped else "empty" if not summary else "summary_frame"
-                log_audit({**audit, "status": "rejected_summary", "reason": reason, "reward": 0.0})
-                rewards.append(0.0)
-                continue
-            if request_count >= max_requests:
-                log_audit({**audit, "status": "request_budget_exhausted"})
-                raise RuntimeError(f"Office reward exhausted its {max_requests}-request budget")
-
-            projector = OfficeCoMemCore(
-                task=TaskSpec("workbuddy", "1.0", row["task_id"], row["instruction"]),
-                summarizer=None, include_covered_steps=True,
-            )
-            projector.summary = summary
-            projector.covered_turns = row["covered_turns"]
-            projected = projector.project_request({"messages": row["history"]})
-            payload = prepare_request({**projected, "model": ROUTE, "tools": row["tools"]}, ROUTE)
-            payload["model"] = FROZEN_ACTOR_MODEL
-            if actor_temperature is not None:
-                payload["temperature"] = actor_temperature
-            if payload["tools"] != row["tools"]:
-                raise ValueError("Archived Office tool schema changed during strict replay")
-
-            request_count += 1
-            started = time.monotonic()
-            try:
-                response = normalized_response(client.complete(payload))
-                choice = response["choices"][0]
-                flags = compare_actor_actions(
-                    row["reference"], row["reference_finish_reason"], choice["message"], choice["finish_reason"],
-                )
-            except (RuntimeError, ValueError, KeyError, TypeError) as exc:
-                reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-                log_audit({
-                    **audit, "status": "actor_error", "request_number": request_count, "reason": reason,
-                    "actor_latency_ms": round((time.monotonic() - started) * 1000),
-                })
-                raise RuntimeError(f"Frozen Actor failed for {sample_id}: {reason}") from None
-            binary_reward = float(flags["action_match"])
-            reward = binary_reward
-            if scorer is not None:
-                reward, details = score_official_action(row["reference"], choice["message"])
-                audit.update(official_reward=reward, official_details=details,
-                             reference_tool_calls=len(row["reference"].get("tool_calls") or []),
-                             actor_tool_calls=len(choice["message"].get("tool_calls") or []))
-                if reward_scheme == "adapted":
-                    reward, details = score_office_action(
-                        scorer, row["reference"], row["reference_finish_reason"],
-                        choice["message"], choice["finish_reason"],
-                    )
-                    audit["adapted_details"] = details
-            usage = response.get("usage") or {}
-            log_audit({
-                **audit, "status": "scored", "request_number": request_count, "reward": reward,
-                "binary_reward": binary_reward,
-                "actor_finish_reason": choice["finish_reason"],
-                "actor_latency_ms": round((time.monotonic() - started) * 1000),
-                "actor_prompt_tokens": usage.get("prompt_tokens"),
-                "actor_completion_tokens": usage.get("completion_tokens"),
-                **{name: flags[name] for name in ("action_match", "mode_match", "tools_match", "path_match", "bash_match")},
-            })
-            rewards.append(reward)
+        with state_lock:
+            for idx, item in enumerate(items):
+                if budget_exhausted_idx is not None and idx == budget_exhausted_idx:
+                    log_audit({**item["audit"], "status": "request_budget_exhausted"})
+                    raise RuntimeError(f"Office reward exhausted its {max_requests}-request budget")
+                if item["rejected"]:
+                    log_audit(item["audit"])
+                    rewards.append(item["reward"])
+                    continue
+                reward, record, error_msg = results[idx]
+                log_audit(record)
+                if error_msg is not None:
+                    raise RuntimeError(error_msg) from None
+                rewards.append(float(reward))
         return rewards
 
     return office_action_consistency_reward
