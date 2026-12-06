@@ -660,7 +660,8 @@ def main() -> int:
             audit_rows_finally, _ = _read_jsonl_dicts(audit_path)
             ok_rows = [row for row in audit_rows_finally if row.get("status") == "ok"]
             if ok_rows:
-                prompt_tok = sum(r.get("prompt_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_tokens"), int))
+                prompt_list = [r.get("prompt_tokens") for r in ok_rows if isinstance(r.get("prompt_tokens"), int)]
+                prompt_tok = sum(prompt_list)
                 comp_tok = sum(r.get("completion_tokens", 0) for r in ok_rows if isinstance(r.get("completion_tokens"), int))
                 hit_tok = sum(r.get("prompt_cache_hit_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_cache_hit_tokens"), int))
                 miss_tok = sum(r.get("prompt_cache_miss_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_cache_miss_tokens"), int))
@@ -672,6 +673,8 @@ def main() -> int:
                     "cache_hit_tokens": hit_tok,
                     "cache_miss_tokens": miss_tok,
                     "cache_hit_rate": round(hit_tok / prompt_tok, 4) if prompt_tok > 0 else None,
+                    "max_prompt_tokens": max(prompt_list) if prompt_list else 0,
+                    "mean_prompt_tokens_per_call": round(prompt_tok / len(prompt_list), 1) if prompt_list else 0.0,
                 }
                 result.setdefault("timing", {})["actor_latency_ms_total"] = actor_lat
         wall_ms = int((time.monotonic() - trial_started) * 1000)

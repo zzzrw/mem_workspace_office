@@ -22,7 +22,7 @@ def test_trial_output_dir_naming_and_validation(tmp_path):
 
 def test_resolve_groups_presets_and_custom_json(tmp_path):
     defaults = eval_mod.resolve_groups()
-    assert [g["name"] for g in defaults] == ["full", "obs_masking_m6", "acon_o4k_h16k_r2", "acm_h8_r2"]
+    assert [g["name"] for g in defaults] == ["full", "obs_masking_m6", "acon_o16k_h48k_r4", "acm_h8_r2"]
 
     custom_file = tmp_path / "groups.json"
     custom_file.write_text(json.dumps([
@@ -221,3 +221,214 @@ def test_main_dry_run_and_mocked_execution(tmp_path, monkeypatch, capsys):
     assert summary["status"] == "completed"
     assert summary["groups"]["full"]["aggregate"]["mean_reward"] == pytest.approx(0.95)
     assert (run_dir / "comparison.md").is_file()
+
+
+def test_load_all_office_task_ids_and_peak_prompt_fallback(tmp_path):
+    tasks_dir = tmp_path / eval_mod.OFFICE_TASKS_REL_DIR
+    tasks_dir.mkdir(parents=True)
+    for tid in eval_mod.VAL_CLOSED_LOOP_TASKS:
+        (tasks_dir / tid).mkdir()
+    for i in range(46):
+        (tasks_dir / f"extra-task-{i:02d}").mkdir()
+
+    loaded = eval_mod.load_all_office_task_ids(tmp_path, val_first=True)
+    assert len(loaded) == 50
+    assert loaded[:4] == eval_mod.VAL_CLOSED_LOOP_TASKS
+    assert loaded[4:] == sorted(f"extra-task-{i:02d}" for i in range(46))
+
+    # Peak prompt stats fallback from strict-audit.jsonl when absent from actor_usage
+    trial_dir = tmp_path / "trial-fallback"
+    trial_dir.mkdir()
+    (trial_dir / "strict-audit.jsonl").write_text(
+        "\n".join([
+            json.dumps({"status": "ok", "prompt_tokens": 1200}),
+            json.dumps({"status": "upstream_retry", "prompt_tokens": 99999}),
+            json.dumps({"status": "ok", "prompt_tokens": 2400}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    rec = eval_mod.extract_task_record(
+        group_name="acm_h8_r2",
+        baseline="acm",
+        task_id="t-fb",
+        run_dir=trial_dir,
+        report={
+            "category": "doc-ops",
+            "actor_model": "deepseek-v4.1-flash",
+            "upstream_url": "https://example.com/v1",
+            "passed": True,
+            "scored": True,
+            "normal_termination": True,
+            "scores": [{"reward": 0.85, "tests_passed": 17, "tests_total": 20}],
+            "strict_audit": {"all_strict": True},
+            "docker": {"cleanup_passed": True},
+            "actor_usage": {
+                "ok_calls": 2,
+                "prompt_tokens": 3600,
+                "completion_tokens": 120,
+                "cache_hit_tokens": 2000,
+                "cache_miss_tokens": 1600,
+                "cache_hit_rate": 0.5556,
+            },
+            "memory_metrics": {
+                "completed_steps": 5,
+                "compression_count": 2,
+                "obs_compression_count": 1,
+                "hist_compression_count": 1,
+                "manage_context_count": 2,
+                "query_memory_count": 1,
+                "archive_count": 2,
+            },
+        },
+    )
+    assert rec["category"] == "doc-ops"
+    assert rec["max_prompt_tokens"] == 2400
+    assert rec["mean_prompt_tokens_per_call"] == 1800.0
+    assert rec["obs_compression_count"] == 1
+    assert rec["manage_context_count"] == 2
+    assert rec["query_memory_count"] == 1
+
+    agg = eval_mod.aggregate_group_metrics([rec])
+    assert agg["max_prompt_tokens_across_tasks"] == 2400
+    assert agg["mean_peak_prompt_tokens"] == 2400.0
+    assert agg["total_obs_compression_count"] == 1
+    assert agg["total_hist_compression_count"] == 1
+    assert agg["total_manage_context_count"] == 2
+    assert agg["total_query_memory_count"] == 1
+    assert agg["by_category"]["doc-ops"]["mean_reward"] == pytest.approx(0.85)
+
+
+def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "runs").mkdir(parents=True)
+    staged_root = fake_repo / "upstream/workbuddy-bench/.workspace/tmp/staged"
+    staged_root.mkdir(parents=True)
+    monkeypatch.setattr(eval_mod, "REPO", fake_repo)
+    monkeypatch.setattr(eval_mod, "PYTHON", fake_repo / ".venv-office/bin/python")
+
+    archive_root = tmp_path / "external_data3" / "eval1"
+    attempts = {"task-1": 0}
+
+    def fake_subprocess_run(cmd, **_kwargs):
+        out_dir = Path(cmd[cmd.index("--output") + 1])
+        tid = cmd[cmd.index("--task-id") + 1]
+        attempts[tid] = attempts.get(tid, 0) + 1
+        rid = f"strict-single-000{attempts[tid]:x}"
+        (out_dir / "run-metadata.json").write_text(json.dumps({"run_id": rid}), encoding="utf-8")
+        (out_dir / "harness-rootfs.tar").write_bytes(b"tarbytes")
+        (out_dir / "harness-root" / "bin").mkdir(parents=True)
+        (out_dir / "harness-root" / "bin" / "cbc").write_text("x", encoding="utf-8")
+        (staged_root / rid).mkdir()
+        (staged_root / rid / "tmp.txt").write_text("staged", encoding="utf-8")
+
+        # First attempt of task-1 fails; second passes.
+        passed = attempts[tid] >= 2
+        (out_dir / "report.json").write_text(json.dumps({
+            "category": "data-file-ops",
+            "actor_model": "deepseek-v4.1-flash",
+            "upstream_url": "https://maas.example/v1",
+            "passed": passed,
+            "scored": passed,
+            "normal_termination": passed,
+            "scores": [{"reward": 0.9 if passed else 0.0, "tests_passed": 9 if passed else 0, "tests_total": 10}],
+            "strict_audit": {"all_strict": passed},
+            "docker": {"cleanup_passed": passed},
+            "actor_usage": {
+                "ok_calls": 4,
+                "prompt_tokens": 4000,
+                "completion_tokens": 200,
+                "cache_hit_tokens": 3000,
+                "cache_miss_tokens": 1000,
+                "cache_hit_rate": 0.75,
+                "max_prompt_tokens": 1500,
+                "mean_prompt_tokens_per_call": 1000.0,
+            },
+            "timing": {"actor_latency_ms_total": 800, "trial_wall_time_ms": 1200},
+        }), encoding="utf-8")
+        return SimpleNamespace(returncode=0 if passed else 1)
+
+    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+
+    staging_dir = fake_repo / "runs" / "stage-group1"
+    rc1 = eval_mod.main([
+        "--run-dir", str(staging_dir),
+        "--archive-dir", str(archive_root / "full"),
+        "--groups", "full",
+        "--tasks", "task-1",
+    ])
+    assert rc1 == 0
+    archived_trial = archive_root / "full" / "full" / "workbuddy-office-strict-single-full-task-1"
+    assert (archived_trial / "report.json").is_file()
+    assert not (archived_trial / "harness-rootfs.tar").exists()
+    assert not (archived_trial / "harness-root").exists()
+    assert not (staged_root / "strict-single-0001").exists()
+    assert not (staging_dir / "full" / "workbuddy-office-strict-single-full-task-1").exists()
+
+    # Resume with new group + memory config should retry failed task-1 AND update memory_model metadata
+    rc2 = eval_mod.main([
+        "--run-dir", str(staging_dir),
+        "--archive-dir", str(archive_root / "full"),
+        "--groups", "full",
+        "--tasks", "task-1",
+        "--resume",
+    ])
+    assert rc2 == 0
+    assert attempts["task-1"] == 2
+    s1 = json.loads((archive_root / "full" / "summary.json").read_text(encoding="utf-8"))
+    assert s1["groups"]["full"]["aggregate"]["passed_count"] == 1
+    assert s1["groups"]["full"]["tasks"]["task-1"]["run_dir"] == str(archived_trial)
+
+    # Resuming again reuses the passed report without rerunning subprocess
+    rc3 = eval_mod.main([
+        "--run-dir", str(staging_dir),
+        "--archive-dir", str(archive_root / "full"),
+        "--groups", "full",
+        "--tasks", "task-1",
+        "--resume",
+    ])
+    assert rc3 == 0
+    assert attempts["task-1"] == 2
+
+    # Second group summary to test --merge-summaries & memory metadata preservation
+    second_summary_path = archive_root / "acon" / "summary.json"
+    second_summary_path.parent.mkdir(parents=True)
+    second_summary_path.write_text(json.dumps({
+        "run_dir": str(archive_root / "acon"),
+        "started_at": "2026-12-07T00:01:00+00:00",
+        "finished_at": "2026-12-07T00:05:00+00:00",
+        "status": "completed",
+        "config": {
+            "tasks": ["task-1"],
+            "concurrency": 2,
+            "max_turns": 60,
+            "agent_timeout_sec": 600.0,
+            "trial_timeout_sec": 720.0,
+            "upstream_url": "https://maas.example/v1",
+            "actor_model": "deepseek-v4.1-flash",
+            "api_key_env": "MAAS_API_KEY",
+            "memory_base_url": "http://127.0.0.1:8145",
+            "memory_model": "qwen35-4b",
+            "groups": [{"name": "acon_o16k_h48k_r4", "baseline": "acon", "extra_args": []}],
+        },
+        "groups": {
+            "acon_o16k_h48k_r4": {
+                "name": "acon_o16k_h48k_r4",
+                "baseline": "acon",
+                "extra_args": [],
+                "tasks": {},
+                "aggregate": eval_mod.aggregate_group_metrics([]),
+            }
+        },
+    }), encoding="utf-8")
+
+    merged_out = archive_root / "merged"
+    rc_merge = eval_mod.main([
+        "--merge-summaries", str(archive_root / "full" / "summary.json"), str(second_summary_path),
+        "--merge-output", str(merged_out),
+    ])
+    assert rc_merge == 0
+    merged = json.loads((merged_out / "summary.json").read_text(encoding="utf-8"))
+    assert list(merged["groups"]) == ["full", "acon_o16k_h48k_r4"]
+    assert merged["config"]["memory_model"] == "qwen35-4b"
+    assert merged["status"] == "completed"
+    assert (merged_out / "comparison.md").is_file()
