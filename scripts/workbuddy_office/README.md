@@ -45,6 +45,41 @@ WB_OFFICE_COMEM_MAX_TOKENS=8192 \
 
 设置 `WB_OFFICE_ACTOR_FINISH_GUIDANCE=1` 可启用 Office Actor 收尾提示。连续三次相同工具调用得到相同结果时，Actor 会收到一次复核提醒。工具结果或任务要求变化后可以再次触发。轨迹记录是否触发，官方评分仍依据实际产物。
 
+## GRPO 短训
+
+验证使用独立环境 `/data3/zrw/venv-grpo/bin/python`，安装了 TRL 1.19.0、Transformers 5.26.0 和 PEFT 0.22.0。训练入口直接加载本地 G4 权重，摘要生成和 LoRA 更新在同一张 GPU 上执行。冻结的 `deepseek-v4.1-flash` Actor 通过现有 MAAS 路由给候选摘要评分。 [已验证的环境和参数](../../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json)
+
+从仓库根目录执行。先用 `nvidia-smi`、`free -h` 和 `ps -u "$(id -un)"` 核对负载，再把所选空闲 GPU 编号设置为 `GRPO_GPU_ID`。以下参数复现单卡短训配置，运行目录须为新目录。
+
+```sh
+CUDA_VISIBLE_DEVICES="${GRPO_GPU_ID:?请设置已核对空闲的 GPU 编号}" \
+PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
+  /data3/zrw/venv-grpo/bin/python -m scripts.workbuddy_office.train_comem_grpo \
+  --mode office --office-reward adapted --all-office-examples \
+  --num-generations 4 --max-prompt-tokens 29000 --max-completion-length 1536 \
+  --learning-rate 1e-5 --beta 0.01 --save-every 3 \
+  --output-dir "runs/office-grpo-$(date +%Y%m%d-%H%M%S)" \
+  --tensorboard-dir "runs/office-grpo-$(date +%Y%m%d-%H%M%S)-tb"
+```
+
+`--all-office-examples` 只使用通过来源和冻结 Actor 核验的训练边界。单边界试跑可用 `--example-index` 选择样本。输出包含训练进度 `metrics.json`、逐候选分数 `office_rewards.jsonl`、周期检查点及有效更新后的 `adapter/`。传入 `--tensorboard-dir`（须为新目录且不同于 `--output-dir`）会在训练中实时写入 `rollout/*`、`office/*` 和 `train/*` 标量。
+
+已有运行目录可离线导出 TensorBoard 事件（可选附带已完成的闭环评测结果）：
+
+```sh
+PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
+  /data3/zrw/venv-grpo/bin/python -m scripts.workbuddy_office.comem_grpo_tensorboard \
+  --run-dir runs/office-grpo-validation-20261206-YIEsUn/training \
+  --log-dir runs/office-grpo-validation-20261206-YIEsUn/tensorboard \
+  --evaluation runs/office-grpo-validation-20261206-YIEsUn/closed-loop-result.json
+
+/data3/zrw/venv-grpo/bin/tensorboard \
+  --logdir runs/office-grpo-validation-20261206-YIEsUn/tensorboard \
+  --host 127.0.0.1 --port 6006
+```
+
+训练版和 G4 的闭环比较应在权重冻结后进行，使用同一 vLLM 服务和 WorkBuddy 官方评分器。当前训练入口的组大小上限是 4。 [入口参数](train_comem_grpo.py) · [TensorBoard 导出](comem_grpo_tensorboard.py) · [配对评测的方法与结果](../../docs/experiment-handoff.md#grpo-小规模验证)
+
 ## 50 题与结果核对
 
 - 单卡两路 smoke 让两个独立单题控制器共用一个 vLLM 端口。双卡 smoke 每卡运行一个模型副本，各用独立的端口和容器名。最近两题复测通过控制器设置了每题 600 秒的墙钟上限，`--max-turns` 单独限制 CBC 轮次。复测配置、排队指标和清理结果见[交接页](../../docs/experiment-handoff.md#摘要复测)。

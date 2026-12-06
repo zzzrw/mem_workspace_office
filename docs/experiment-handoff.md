@@ -1,12 +1,63 @@
 # Office baseline 交接
 
-更新于 2026-12-04。当前目标是跑 WorkBuddy Office v1.0 的 50 道官方题，拿到 baseline 的最终得分和实际上下文用量，再判断是否微调。A/B/C [配置](../configs/experiments/archive/abc/)和[历史交接](archive/2026-12-02-ablation-handoff.md)已归档。
+更新于 2026-12-06。**Stage 3.5 已通过，Stage 4 判定 `NO-GO`。** 后续 GRPO 小规模诊断验证了训练可行性，并观察到单轮闭环改善，正式扩训暂缓。本轮训练进程和评测容器已退出，所用 GPU 已释放。 [实验计划与判定规则](comem-office-feasibility-plan.md) · [GRPO 验证](#grpo-小规模验证)
 
-本轮评测已暂停，50 题未启动。已完成的复测保留在 `runs/`，本轮创建的评测容器和 CoMem 服务已清理。
+## 最新结果
 
-## 摘要复测
+- **训练与开发集。** `Qwen3.5-4B` LoRA SFT 使用 47 条训练样本，来自 6 道题，另有 4 条验证样本。训练跑了 3 轮，第 2 轮验证 loss 最低。实际数据构建关闭了 Actor 探针过滤。Stage 3.5 四题均正常结束，零输出截断，零记忆故障。仅两题实际压缩。股基收益对比的调用数由 17 降至 14，合同抽取由 14 增至 60。 [数据 QC](../runs/stage2-sft-dataset-v1/dataset_qc.json) · [训练摘要](../runs/stage3-sft-qwen35-v1/train_summary.json) · [开发集结果](../runs/stage35-dev-regression-20261206-003947/gate_result.json)
+- **独立验收。** `G0`（不压缩）、`G1`（旧官方版）、`G3`（未训练版）、`G4`（SFT 版）各跑四题。正式验收沿用冻结的 Actor 设置。四组各获得四个确定性得分，`G1` 的估值题超时，其余三组四题均正常结束。正式新题采用同批对照。开发集证据来自前一批 Stage 3.5 和下节单独记录的两题诊断。 [Stage 4 判定及逐题数据](../runs/comem-followup-20261206-cVNe2E/stage4/stage4_result.json)
 
-最新复测使用 `comem-qwen3-4b`、`office-task-state`、K=4、摘要上限 8,192 token、Actor 轮次上限 60，以及每题 600 秒的控制器上限。单张 A100 同时运行两道官方任务，vLLM 采样峰值为两条摘要请求同时执行。Actor 收尾提示未开启。[执行参数、评分和清理记录](../runs/workbuddy-office-comem-repetition-two-Mzdm22iE/summary.json)
+| Stage 4 必压题 | 得分 G0 / G3 / G4 | Actor 调用 G0 / G3 / G4 | 实际压缩次数 G3 / G4 |
+| --- | --- | --- | --- |
+| 资产估值限额 | 0.9076 / 0.8227 / 0.8152 | 16 / 13 / 19 | 0 / 1 |
+| 交付包差异核对 | 0.9398 / 0.9398 / 0.9337 | 20 / 20 / 15 | 1 / 1 |
+
+两道必压题由 `G0` 轨迹提前确定。`G4` 在这两题的累计输入 token 比 `G0` 少 4.4%，做题总耗时增加 65.0%，折算成本增加 43.6%。估值题掉分 0.0924，超过 0.08 的单题底线。四题均分 `G0` 为 0.90833，`G3` 为 0.87243，`G4` 为 0.87770。层 A 未通过，层 B 保留为未判定。 [必压题名单](../runs/comem-followup-20261206-cVNe2E/stage4/gate_manifest.json) · [验收结果](../runs/comem-followup-20261206-cVNe2E/stage4/stage4_result.json)
+
+## GRPO 小规模验证
+
+**训练链路已验证。** 从 `G4` 的 Qwen3.5-4B SFT 权重出发，用单张 A100 40GB 在三道训练题的 11 个压缩边界上跑一轮 LoRA GRPO。每个边界生成 4 份候选摘要，共 44 份，43 份进入冻结 Actor 评分，1 份因生成截断被拒收。11 步更新后有 256 个 LoRA 张量发生变化，峰值保留显存约 37.0 GiB，训练耗时约 32 分钟。128 项测试通过。 [训练参数与指标](../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json) · [测试日志](../runs/office-grpo-validation-20261206-YIEsUn/pytest.log)
+
+**奖励适配以发布的官方评分器为基础。** 评分时把 Office Bash 的 `command` 映射到 `cmd`，忽略 Bash 的描述字段，并处理正常收尾与批量工具调用。同一批 Actor 回复上，适配分和原始官方分各有 9/11 组出现组内分差，二元匹配有 6/11 组。适配后正确收尾得 10 分，继续调用工具得 0 分。错误的相似文件名仍可能得分更高，例如一个错误路径得 8.16 分，正确路径仅加引号得 7.00 分。完整历史重复回放也有波动，11 个边界中有 10 个的适配分在两次回放间变化。 [适配实现](../scripts/workbuddy_office/comem_office_action.py) · [奖励对照](../runs/office-grpo-validation-20261206-YIEsUn/reward-controls.json) · [回放汇总](../runs/office-grpo-validation-20261206-YIEsUn/reward-validation-result.json)
+
+**四题闭环。** 在复用的 `val-closed-loop` 上，以同一个 vLLM 进程、同一个冻结 Actor 和 WorkBuddy 确定性评分器比较 G4 与 G4+GRPO。四题均分从 0.87925 到 0.89485，Actor 输入 token 少 36.7%，做题总耗时少 29.5%。所有题均出分，G4 有一题达到调用上限。 [评测配置](../runs/office-grpo-validation-20261206-YIEsUn/evaluation-plan.json) · [逐题结果](../runs/office-grpo-validation-20261206-YIEsUn/closed-loop-result.json)
+
+| 任务 | 得分 G4 → G4+GRPO | Actor 调用 | 实际压缩 |
+| --- | ---: | ---: | ---: |
+| 资产估值限额 | 0.9001 → 0.8926 | 10 → 12 | 0 → 0 |
+| 保修追偿分摊 | 0.8830 → 0.8830 | 18 → 11 | 1 → 0 |
+| 手册通知插入 | 0.8182 → 0.8701 | 8 → 7 | 0 → 0 |
+| 交付包差异核对 | 0.9157 → 0.9337 | 60 → 18 | 8 → 1 |
+
+交付包题是本轮唯一两组均实际压缩的任务。两组都在第 14 次 Actor 调用触发首次压缩，G4 达到 60 次上限，G4+GRPO 在 18 次正常收尾。此前 G4 也曾以 15 次调用正常收尾并拿到 0.9337。固定估值和交付包两题的压缩前缀、各用两个种子生成摘要后，GRPO 的下一步动作适配分为 1 胜、1 平、2 负。当前证据只支持这轮观察到的改善，跨次收益仍待验证。 [历史 G4 结果](../runs/comem-followup-20261206-cVNe2E/stage4/run_1/G4/summary.json) · [固定前缀结果](../runs/office-grpo-validation-20261206-YIEsUn/fixed-prefix-result.json)
+
+### 组大小与官方配置
+
+组大小指同一压缩边界生成的候选摘要数。各候选分别接受 Actor 评分，再用组内奖励计算相对优势。同组分数完全相同时，这组没有提供动作奖励的相对偏好。本轮唯一的收尾边界里，4 份候选都让 Actor 继续调用工具，奖励全为 0。组大小和每批输入的独立前缀数是两个参数。 [收尾组日志](../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json#L118)
+
+| 参数 | 论文附录 H | 官方 GLM 发布脚本 | 本轮 Office |
+| --- | --- | --- | --- |
+| 每个前缀的候选数 | 16 | 16 | 4 |
+| 每批输入的前缀数 | 128 | 16 | 每步 1 个 |
+| 摘要模型 | Qwen3-4B | Qwen3-4B SFT | Qwen3.5-4B Office SFT |
+| 学习率 / KL 系数 | 1e-6 / 0.01 | 1e-6 / 0.01 | 1e-5 / 0.01 |
+| 输入上限 / 摘要上限（token） | 32,768 / 2,048 | 121,072 / 2,048 | 29,000 / 1,536 |
+| GRPO 轮数 | 3 | 1 | 1，共 11 步 |
+
+[论文附录 H](https://arxiv.org/html/2605.30842v1#A8) · [固定版官方 GLM 训练脚本](../upstream/CoMem/training/examples/grpo_sum_trainer/run_swebench_qwen3_4b_glm_pv5_2048_v2_grp16.sh) · [本轮实际配置](../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json)
+
+**扩训前的验证。** 固定 G4 权重、这 11 个训练前缀、Actor 配置和奖励版本，每个前缀采 16 份摘要，共 176 份。对同一批候选多次抽取 4 份，对比组内同分率、正确收尾出现率及已核对的正负候选排序。当前训练入口支持组大小 2、3、4。若在显存预算内分批生成 16 份，应先用同一份策略完成整组采样，再统一计算优势和更新。补充收尾和文件路径、参数顺序的对照后，对实际触发压缩的任务做多次闭环配对，验证交付包结果能否复现。 [训练入口](../scripts/workbuddy_office/train_comem_grpo.py) · [运行手册](../scripts/workbuddy_office/README.md#grpo-短训)
+
+## 收尾问题对照
+
+- **通用 Actor 收尾提示。** 合同与股基两题各取一个未完成、一个已核验的时刻。三种输入分别使用完整历史、专家摘要、SFT 摘要。每种输入各开关提示一次，共 24 次单步回放。12 对比较中，开关提示均未改变 Actor 选择交付还是继续调用工具。合同完成时，三种输入下 Actor 都继续查。股基完成时，完整历史和 SFT 摘要都直接收尾，专家摘要下仍继续查。 [回放配置与取样](../runs/comem-followup-20261206-cVNe2E/replay-manifest.json) · [回放结果](../runs/comem-followup-20261206-cVNe2E/replay_summary.json)
+- **专家整题。** 用写训练摘要的 `deepseek-chat` 在线负责压缩，沿用 6 轮触发设置和 2,048 token 摘要上限。合同题 36 次调用、得分 1.0000，股基题 16 次调用、得分 0.9369，两题均正常结束。与此前 Stage 3.5 的 14/60 次（合同 G0/G4）和 17/14 次（股基 G0/G4）可作单轮对照，解读时需考虑做题轨迹的波动。 [专家整题结果](../runs/comem-followup-20261206-cVNe2E/expert-full/summary.json)
+
+**待验证问题。** 训练规模、摘要传递完成证据的质量、Actor 的收尾判断都可能影响效果。先在固定的开发集前缀上对照现有摘要与人工核对的摘要，分别检查「已完成时能否收尾」和「有遗漏时能否继续处理」。人工摘要保留产物、已通过的检查及仍未解决的要求。若它能改善收尾，再考虑补这类训练样本。若完整证据下仍反复检查，先定位 Actor 的收尾判断。 [合同题核验轨迹](../runs/stage35-dev-regression-20261206-003947/G4/workbuddy-office-strict-single-gpu5-contract-extract-L3-014/trial-trajectory.jsonl#L34)
+
+## 早期摘要复测（2026-12-04）
+
+当时的复测使用 `comem-qwen3-4b`、`office-task-state`、K=4、摘要上限 8,192 token、Actor 轮次上限 60，以及每题 600 秒的控制器上限。单张 A100 同时运行两道官方任务，vLLM 采样峰值为两条摘要请求同时执行。Actor 收尾提示未开启。[执行参数、评分和清理记录](../runs/workbuddy-office-comem-repetition-two-Mzdm22iE/summary.json)
 
 | 任务 | 得分 | 单题耗时 | 摘要验收 |
 | --- | ---: | ---: | --- |
@@ -25,12 +76,14 @@
 - **agy 单题 smoke**：原本地 CoMem 跑通分析师预测提取，得分 **0.9367（281/300）**，strict 审计与 Docker 清理均通过。该结果来自早期投影实现。[报告](../runs/workbuddy-office-strict-single-ab9a41971ac286e8/report.json)
 - **早期回测对照**。同一回测题 full context 得分 **0.7549（1,361/1,803）**。早期 CoMem 的 **0.7751** 涉及旧摘要被重复提交并删掉历史，仅用于故障分析。后来 8,192 重跑时拒收了三次长度截断，主动停在第 37 次 Actor 调用，未评分。停跑时一次 `abort` 被误提交，该情形已纳入当前拒收逻辑。[Full context](../runs/workbuddy-office-strict-single-25799626680a4583/report.json) · [早期 CoMem](../runs/workbuddy-office-strict-single-81edebd7047a4db3/report.json) · [停跑报告](../runs/workbuddy-office-strict-single-64c947a4ffa8ad90/report.json)
 
-## 当前实现
+## 基线入口与可选开关
 
 - CoMem 默认使用 v5、K=4、摘要上限 8,192 token。任务状态提示词和 vLLM 重复检测可分别开启。摘要以 `length`、`repetition`、`abort` 等异常原因结束时会被拒收，Actor 继续使用上一份有效摘要和之后的原文。还没有有效摘要时提供完整原文。轨迹记录提示词版本、拒收原因、实际覆盖位置和模型用量。[开关和运行方式](../scripts/workbuddy_office/README.md#单题-baseline)
-- Actor 收尾提示可单独开启，连续三次相同调用得到相同结果时发出一次提醒。有本地测试覆盖，尚未在真题中验证效果。它处理的是工具复核阶段的停滞，摘要解码复读由独立的检测开关处理。[Actor 收尾提示](../scripts/workbuddy_office/README.md#单题-baseline)
+- 运行入口的 Actor 收尾开关可追加系统提示，连续三次相同调用得到相同结果时还会附加一次提醒。上节测试的是独立拟定的通用收尾提示，使用历史请求做单步对照。摘要解码复读由 vLLM 重复检测开关处理。 [Actor 收尾提示](../scripts/workbuddy_office/README.md#单题-baseline)
 
-## 50 题开始前
+## 早期 50 题整批设想
+
+以下是 2026-12-04 的整批评测准备事项。当前实验的选题和决策以 [分阶段计划](comem-office-feasibility-plan.md) 为准。
 
 - 明确要跑的 baseline 及其配置，锁定 Actor、CoMem 模型、提示词、摘要预算和轮次上限。论文的异步流程和 2,048 token 预算与当前同步 Office 配置存在差异。
 - 稳定产出可用摘要的方案待定。做提示词对照时可以固定失败前缀和解码设置，记录摘要能否正常结束、是否保留实际工具证据，以及 Actor 输入最终是否缩短。
