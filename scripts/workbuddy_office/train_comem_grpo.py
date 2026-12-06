@@ -124,7 +124,12 @@ def _single_update(args: argparse.Namespace, report: dict[str, Any], writer: Any
     if args.mode == "office":
         from scripts.workbuddy_office.comem_grpo_reward import build_office_reward, load_office_examples
 
-        examples = load_office_examples(args.office_data, require_actor_model=args.require_actor_model)
+        examples = load_office_examples(
+            args.office_data,
+            require_actor_model=args.require_actor_model,
+            min_source_reward=args.min_source_reward,
+            max_per_task=args.max_examples_per_task,
+        )
         if not args.all_office_examples and args.example_index >= len(examples):
             raise ValueError(f"Requested example index {args.example_index} with only {len(examples)} usable examples")
         if not args.all_office_examples:
@@ -301,7 +306,12 @@ def _vllm_multi_gpu_update(args: argparse.Namespace, report: dict[str, Any]) -> 
     if args.mode == "office":
         from scripts.workbuddy_office.comem_grpo_reward import load_office_examples
 
-        examples = load_office_examples(args.office_data, require_actor_model=args.require_actor_model)
+        examples = load_office_examples(
+            args.office_data,
+            require_actor_model=args.require_actor_model,
+            min_source_reward=args.min_source_reward,
+            max_per_task=args.max_examples_per_task,
+        )
         if not args.all_office_examples and args.example_index >= len(examples):
             raise ValueError(f"Requested example index {args.example_index} with only {len(examples)} usable examples")
         if not args.all_office_examples:
@@ -421,6 +431,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Optional frozen Actor sampling temperature override.")
     parser.add_argument("--require-actor-model", type=str, default=None,
                         help="Optional strict Stage 1 / replay Actor model name guard.")
+    parser.add_argument("--min-source-reward", type=float, default=None,
+                        help="Optional relaxed Stage 1 reward threshold (still requires normal_termination, strict_audit, cleanup, same Actor).")
+    parser.add_argument("--max-examples-per-task", type=int, default=None,
+                        help="Optional deterministic cap on training boundaries per task (prioritizes stop boundaries).")
     parser.add_argument("--office-max-requests", type=int, default=0,
                         help="Optional explicit MaaS Actor request cap (0 = auto from planned completions).")
     # Multi-GPU vLLM rollout + DDP training options

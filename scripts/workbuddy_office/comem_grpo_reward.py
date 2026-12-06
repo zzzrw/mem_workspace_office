@@ -31,6 +31,7 @@ from scripts.workbuddy_office.build_comem_sft_dataset import (
     _normalize_actor_messages,
     assert_allowed_train_task,
     compare_actor_actions,
+    extract_task_reward,
     iter_jsonl_lines,
     load_trial_bundle,
     sha256_text,
@@ -84,6 +85,8 @@ def load_office_examples(
     path: Path,
     *,
     require_actor_model: str | None = None,
+    min_source_reward: float | None = None,
+    max_per_task: int | None = None,
 ) -> list[dict[str, Any]]:
     """Select exact Stage 2 training prompts from admitted, same-Actor Stage 1 traces."""
     if require_actor_model is not None:
@@ -92,6 +95,10 @@ def load_office_examples(
         expected_actor = (require_actor_model.strip(), DEFAULT_MAAS_URL, DEFAULT_API_KEY_ENV)
     else:
         expected_actor = FROZEN_ACTOR
+    if min_source_reward is not None and (not isinstance(min_source_reward, (int, float)) or isinstance(min_source_reward, bool) or not 0.0 <= float(min_source_reward) <= 1.0):
+        raise ValueError("min_source_reward must be in [0, 1]")
+    if max_per_task is not None and (type(max_per_task) is not int or max_per_task < 1):
+        raise ValueError("max_per_task must be a positive integer")
     root = path.parent if path.name == "sft_train.jsonl" else path
     provenance = json.loads((root / "provenance.json").read_text(encoding="utf-8"))
     if provenance.get("schema_version") != "comem-sft-provenance-v1":
@@ -126,13 +133,26 @@ def load_office_examples(
         source = sources[digest]
         if task_id != source["task_id"]:
             raise ValueError(f"Stage 2 source task mismatch: {example_id}")
-        if source["admitted"] is not True:
+        if min_source_reward is None and source["admitted"] is not True:
             continue
         if digest not in loaded_sources:
             loaded_sources[digest] = _load_source(source)
         bundle = loaded_sources[digest]
         if bundle["actor_config"] != expected_actor:
             continue
+        if min_source_reward is not None:
+            rep = bundle["report"]
+            if (
+                rep.get("normal_termination") is not True
+                or not isinstance(rep.get("strict_audit"), dict)
+                or rep["strict_audit"].get("all_strict") is not True
+                or not isinstance(rep.get("docker"), dict)
+                or rep["docker"].get("cleanup_passed") is not True
+            ):
+                continue
+            rew = extract_task_reward(rep)
+            if rew is None or rew < float(min_source_reward):
+                continue
 
         boundary = boundaries[example_id]
         sequence, covered_turns = row["boundary_seq"], row["covered_turns"]
@@ -171,6 +191,24 @@ def load_office_examples(
         })
     if not examples:
         raise ValueError("Stage 2 training split has no admitted fixed-prefix examples with the frozen Actor")
+    if max_per_task is not None:
+        by_task: dict[str, list[dict[str, Any]]] = {}
+        for item in examples:
+            by_task.setdefault(item["task_id"], []).append(item)
+        capped: list[dict[str, Any]] = []
+        for task_id in sorted(by_task):
+            # Prefer stop boundaries first, then deterministic order across trajectories/sequences.
+            ordered = sorted(
+                by_task[task_id],
+                key=lambda r: (
+                    0 if r["reference_finish_reason"] == "stop" else 1,
+                    r["boundary_seq"],
+                    r["source_trajectory_sha256"],
+                    r["example_id"],
+                ),
+            )
+            capped.extend(ordered[:max_per_task])
+        examples = capped
     return sorted(examples, key=lambda row: (row["prompt_tokens"], row["example_id"]))
 
 
