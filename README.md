@@ -1,6 +1,6 @@
 # WorkBuddy Office baseline 评测
 
-当前工作区用于评估 WorkBuddy Office 上的上下文压缩。Stage 4 验收判定 `NO-GO`。后续 GRPO 小规模诊断已验证单卡训练和四题配对评测，跨次任务收益仍待验证，正式扩训暂缓。 [GRPO 验证结果](docs/experiment-handoff.md#grpo-小规模验证)
+当前工作区用于评估 WorkBuddy Office 上的上下文压缩。Stage 4 验收判定 `NO-GO`。后续已完成 GRPO 单卡链路验证及三项扩训前诊断（人工摘要收尾对照、Office 奖励器修复与 `temp=0` 复测、176 份 `G=4/8/16` 同源采样分析）；下一步拟先做精修同源 SFT v2，再推进 `G=8/16` 中规模 GRPO，封存集暂不解封。 [GRPO 与诊断结果](docs/experiment-handoff.md#grpo-小规模验证)
 
 - [当前交接](docs/experiment-handoff.md)记录已验证结果、待解决事项和下一步。
 - [CoMem 分阶段实验计划](docs/comem-office-feasibility-plan.md)记录任务划分、验收规则和执行判定。
