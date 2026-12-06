@@ -58,7 +58,7 @@ PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
   --baseline obs_masking --obs-mask-window 6 --max-turns 60 --agent-timeout-sec 600
 ```
 
-- **`acon` / `acm`**（需先启动本地 `Qwen3.5-4B` vLLM 服务，冻结 `acon_o16k_h48k_r4` 与 `acm_h8_r2`）：
+- **`acon` / `acm` 与全量 50 题跨盘归档**（需先启动本地 `Qwen3.5-4B` vLLM 服务；`--archive-dir` 会自动清理单题临时 `harness-rootfs.tar` / `harness-root/` / `.workspace/tmp/staged/` 并将完整产物原子归档至外部数据盘，默认设置 `WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS=300`）：
 
 ```sh
 WB_OFFICE_MEMORY_BASE_URL=http://127.0.0.1:8145 \
@@ -67,9 +67,23 @@ WB_OFFICE_MEMORY_API_KEY=local \
 WB_OFFICE_MEMORY_DISABLE_THINKING=1 \
 PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
   -m scripts.workbuddy_office.run_trainfree_baselines_eval \
-  --run-dir "runs/trainfree-eval-$(date +%Y%m%d-%H%M%S)" \
-  --groups full obs_masking_m6 acon_o16k_h48k_r4 acm_h8_r2 \
-  --concurrency 2 --max-turns 60 --agent-timeout-sec 600
+  --run-dir "runs/.staging-full50-acon" \
+  --archive-dir "/data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/acon_o16k_h48k_r4" \
+  --groups acon_o16k_h48k_r4 --all-office-tasks \
+  --concurrency 2 --max-turns 60 --agent-timeout-sec 600 --trial-timeout-sec 720 --resume
+```
+
+- 多路独立进程跑完各组后，用 `--merge-summaries` 合并为统一 `summary.json` 与 `comparison.md`：
+
+```sh
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_trainfree_baselines_eval \
+  --merge-summaries \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/full/summary.json \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/obs_masking_m6/summary.json \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/acon_o16k_h48k_r4/summary.json \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/acm_h8_r2/summary.json \
+  --merge-output /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207
 ```
 
 ## GRPO 短训
