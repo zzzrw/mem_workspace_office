@@ -64,6 +64,13 @@
 - **奖励器修复收益在 162 份真实候选上复现**：`bin+`（51 份）与 `bin-`（111 份）分差由旧版 `+3.38`（`8.92 vs 5.54`）扩大至 **`+4.24`**（`7.47 vs 3.23`），且 0/16 命中边界的虚高分从 `8.4–9.0` 压回 `4.08–4.69`。
 - **关键短板与第 2 阶段决策**：① `G >= 8`（优选 `G=16`）是必须项，否则收尾与难边界超半数步数 0 梯度；② **直接用当前 `G4` 上大规模 GRPO 仍不可行**——5/11 个边界（45.5%，含全部 4 个 `crypto-backtest` 边界 `0/64` 与 `html-report::seq20` `0/16`）即使在 `G=16` 下二元动作命中率仍为 **0**，且 `crypto-backtest::seq38::cov30` 在 1,536 token 上限下截断率高达 **62.5%（10/16）**；③ 结合人工摘要收尾对照结论，下一步应按「**先补精修 SFT v2（严格冻结 Actor 同源轨迹 + 开启 Actor 探针与收尾过滤 + 收紧长边界篇幅避免截断）→ 再用 2 卡（1 卡 vLLM 采样 + 1 卡 LoRA 更新）跑 `G=8/16` 中规模 GRPO**」推进，暂不解封 `test-sealed`。 [训练入口](../scripts/workbuddy_office/train_comem_grpo.py) · [运行手册](../scripts/workbuddy_office/README.md#grpo-短训)
 
+## Stage 2B：精修同源 SFT v2 与过闸检验（2026-12-06）
+
+- **同源轨迹补采与数据构建。** 在事前冻结的 14 道训练池内，用冻结 `deepseek-v4.1-flash` 补采 4 轮（`runs/stage1-v2-maas-r1`..`r4`，缓存命中率 94.8%），将严格同源达标池扩至 **12 条轨迹、42 个精确 `K=6` 边界**（5 道题）。经 3 候选教师（`teacher_max_tokens=8192`）、`max_summary_tokens=1100` 硬截断与冻结 Actor 探针 + 收尾硬过滤（`min_probe_adapted_score=4.0`），最终数据集保留 **27 条训练样本**（`html-report`: 17、`board-material`: 7、`crypto-backtest`: 3）+ **2 条验证样本**（`channel-period`: 1、`effective-sop`: 1），摘要长度中位数 **920 tokens**（最大 1,099），全部收尾样本通过 `post_compression_stop_check`。 [轨迹汇总](../runs/stage1-v2-maas-summary.json) · [SFT v2 QC](../runs/stage2-sft-dataset-v2-thr4/dataset_qc.json)
+- **训练与合并。** 单卡 A100 跑 3 轮 LoRA（21 步，耗时 640s，峰值显存 23.1 GiB），验证集 loss 由 `0.6851 → 0.5778`，合并权重存 `/data4/zrw/comem_office_sft/qwen35-4b-merged-v2`（`logits_finite=true`）。 [训练摘要](../runs/stage3-sft-qwen35-v2/train_summary.json)
+- **过闸检验 B（原 11 边界 `G=8` 抽检，全面通过）。** 88 份生成 **0 截断**，`crypto-backtest::seq38::cov30` 截断率由 **62.5% → 0.0%**，平均生成长度由 `1,025.8 → 881.9 tokens`；`crypto-backtest` 打破 `0/64` 零命中壁垒（`2/32`，适配均分 `2.134 → 3.379`）；收尾边界 `seq32` 收尾率翻倍（**12.5% → 25.0%**，`G=8` 命中率 100%）；整体 `G=8` 混合信号率由 `51.0% → 63.6%`。 [G=8 门控报告](../runs/sft-v2-gate-g8-20261206/group8_analysis.json)
+- **过闸检验 A（Stage 3.5 开发集 4 题回归，附带掉分提醒）。** 4/4 正常结束、0 截断、0 记忆故障；合同题调用数由 `G4` 的 60 步压回 **14 步**（1 次压缩、615 tokens），但合同题得分降为 `0.6538`，四题均分 `0.84880`（相对 `G0` `0.94145` 掉分 `0.09265 > 0.05`；其中未压缩的 `analyst-forecast` 由 `0.9067 → 0.8333` 属 Actor 自身波动）。GRPO 完成后需重点复验合同题得分恢复情况。 [Stage 3.5 SFT v2 汇总](../runs/stage35-dev-regression-sft-v2/summary.json)
+
 ## 收尾问题对照
 
 - **通用 Actor 收尾提示。** 合同与股基两题各取一个未完成、一个已核验的时刻。三种输入分别使用完整历史、专家摘要、SFT 摘要。每种输入各开关提示一次，共 24 次单步回放。12 对比较中，开关提示均未改变 Actor 选择交付还是继续调用工具。合同完成时，三种输入下 Actor 都继续查。股基完成时，完整历史和 SFT 摘要都直接收尾，专家摘要下仍继续查。 [回放配置与取样](../runs/comem-followup-20261206-cVNe2E/replay-manifest.json) · [回放结果](../runs/comem-followup-20261206-cVNe2E/replay_summary.json)
