@@ -19,14 +19,18 @@ from scripts.workbuddy_office.build_comem_sft_dataset import (
     TRAIN_FEASIBILITY_TASKS,
     TRAIN_RESERVE_TASKS,
     CandidateCache,
+    _build_effective_teacher_prompt,
     _canonical_tools_hash,
     _teacher_fingerprint,
     assert_allowed_train_task,
     build_sft_dataset,
     compare_actor_actions,
+    evaluate_probe_trigger,
     extract_boundaries_for_trial,
     is_admitted_stage1_trial,
     load_trial_bundle,
+    make_teacher_callable,
+    probe_trigger_passes,
     sha256_file,
     split_train_val_tasks,
     validate_endpoint_url,
@@ -39,6 +43,7 @@ from scripts.workbuddy_office.train_comem_sft import (
     _set_use_cache,
     assert_disjoint_splits,
     assert_loss_mask_invariants,
+    assert_merged_output_safe,
     build_supervised_example,
     compute_supervised_loss,
     load_sft_jsonl,
@@ -94,6 +99,7 @@ def _write_synthetic_trial(
     num_tool_turns: int = 14,
     reward: float = 0.92,
     normal_termination: bool = True,
+    actor_model: str | None = "deepseek-v4.1-flash",
 ) -> Path:
     trial_dir = root / task_id
     trial_dir.mkdir(parents=True, exist_ok=True)
@@ -113,13 +119,15 @@ def _write_synthetic_trial(
         json.dumps({"tools_schema_hash": schema_hash, "tools": tools}),
         encoding="utf-8",
     )
-    report = {
+    report: dict[str, Any] = {
         "task_id": task_id,
         "normal_termination": normal_termination,
         "scores": [{"reward": reward}],
         "strict_audit": {"all_strict": True},
         "docker": {"cleanup_passed": True},
     }
+    if actor_model is not None:
+        report["actor_model"] = actor_model
     (trial_dir / "report.json").write_text(json.dumps(report), encoding="utf-8")
 
     messages: list[dict[str, Any]] = [
@@ -1142,5 +1150,474 @@ def test_compute_supervised_loss_direct_paths_and_refusal(monkeypatch):
         compute_supervised_loss(
             _UnsupportedModel(), input_ids=input_ids, attention_mask=attention_mask, labels=labels, prompt_len=prompt_len,
         )
+
+
+def test_require_actor_model_filters_mismatched_and_records_skip_reasons(tmp_path):
+    run_root = tmp_path / "stage1-mixed"
+    _write_synthetic_trial(
+        run_root, "trade-pnl-positions-L4-007", num_tool_turns=14, reward=0.95, actor_model="deepseek-v4.1-flash",
+    )
+    _write_synthetic_trial(
+        run_root, "calendar-dida-sync-state", num_tool_turns=14, reward=0.95, actor_model="deepseek-chat",
+    )
+    _write_synthetic_trial(
+        run_root, "channel-period-compare-L4-017", num_tool_turns=14, reward=0.95, actor_model=None,
+    )
+
+    ok_match, reasons_match = is_admitted_stage1_trial(
+        "trade-pnl-positions-L4-007",
+        {
+            "normal_termination": True,
+            "strict_audit": {"all_strict": True},
+            "docker": {"cleanup_passed": True},
+            "scores": [{"reward": 0.95}],
+            "actor_model": "deepseek-v4.1-flash",
+        },
+        require_actor_model="deepseek-v4.1-flash",
+    )
+    assert ok_match and reasons_match == []
+
+    ok_mismatch, reasons_mismatch = is_admitted_stage1_trial(
+        "calendar-dida-sync-state",
+        {
+            "normal_termination": True,
+            "strict_audit": {"all_strict": True},
+            "docker": {"cleanup_passed": True},
+            "scores": [{"reward": 0.95}],
+            "actor_model": "deepseek-chat",
+        },
+        require_actor_model="deepseek-v4.1-flash",
+    )
+    assert not ok_mismatch
+    assert "actor_model_mismatch:deepseek-chat!=deepseek-v4.1-flash" in reasons_mismatch
+
+    out_dir = tmp_path / "sft-v2-out"
+    res = build_sft_dataset(
+        run_dirs=[run_root],
+        output_dir=out_dir,
+        teacher_fn=lambda *_: {"summary": VALID_V2_SUMMARY, "finish_reason": "stop"},
+        token_counter=lambda s: len(s.split()),
+        tokenizer_source="test:word",
+        require_actor_model="deepseek-v4.1-flash",
+        val_task_count=0,
+    )
+    qc = res["qc"]
+    assert qc["source_trials"]["discovered"] == 3
+    assert qc["source_trials"]["admitted"] == 1
+    assert qc["source_trials"]["active"] == 1
+    assert qc["source_trials"]["require_actor_model"] == "deepseek-v4.1-flash"
+    skipped_by_task = {item["task_id"]: item["reasons"] for item in qc["source_trials"]["skipped"]}
+    assert set(skipped_by_task.keys()) == {"calendar-dida-sync-state", "channel-period-compare-L4-017"}
+    assert any("actor_model_mismatch:deepseek-chat!=deepseek-v4.1-flash" in r for r in skipped_by_task["calendar-dida-sync-state"])
+    assert any("actor_model_mismatch:missing!=deepseek-v4.1-flash" in r for r in skipped_by_task["channel-period-compare-L4-017"])
+    assert qc["splits"]["train_tasks"] == ["trade-pnl-positions-L4-007"]
+
+    # If ALL trials fail require_actor_model, fail closed with clear error.
+    with pytest.raises(ValueError, match="actor_model='other-model'"):
+        build_sft_dataset(
+            run_dirs=[run_root],
+            output_dir=tmp_path / "sft-empty",
+            teacher_fn=lambda *_: {"summary": VALID_V2_SUMMARY, "finish_reason": "stop"},
+            token_counter=lambda s: len(s.split()),
+            tokenizer_source="test:word",
+            require_actor_model="other-model",
+        )
+
+
+def test_teacher_candidates_ranking_probe_selection_and_resumable_cache(tmp_path):
+    """Multi-candidate generation picks the best candidate by: probe/stop pass > higher adapted_score > shorter > lower idx."""
+    trial_dir = _write_synthetic_trial(tmp_path / "runs", "trade-pnl-positions-L4-007", num_tool_turns=15)
+    bundle = load_trial_bundle(trial_dir)
+    cache_path = tmp_path / "multi_cache.jsonl"
+    cache = CandidateCache(cache_path)
+
+    # Candidate 0: valid, shorter, passes trigger, FAILS stop check (mentions unresolved discrepancy).
+    cand0_summary = VALID_V2_SUMMARY.replace("- None.", "- Pending audit on ledger sheet.")
+    # Candidate 1: valid, slightly longer, passes trigger AND PASSES stop check.
+    cand1_summary = VALID_V2_SUMMARY.replace(
+        "reconciled 120 entries.",
+        "reconciled 120 entries across Q1 Q2 Q3 ledgers with exact row totals.",
+    )
+    # Candidate 2: valid, passes trigger AND PASSES stop check, AND is shorter than candidate 1 -> MUST WIN!
+    cand2_summary = VALID_V2_SUMMARY.replace("120 entries", "120 rows")
+
+    teacher_calls: list[int] = []
+
+    def multi_teacher(student_prompt, boundary_seq, prompt_hash, attempt, prev_reasons, *, candidate_idx=0):
+        teacher_calls.append(candidate_idx)
+        by_idx = {0: cand0_summary, 1: cand1_summary, 2: cand2_summary}
+        return {"summary": by_idx[candidate_idx], "finish_reason": "stop", "prompt_tokens": 100, "completion_tokens": 40}
+
+    probe_calls = 0
+
+    def selective_probe(projected_messages, tools):
+        nonlocal probe_calls
+        probe_calls += 1
+        summary_msg = projected_messages[2]["content"]
+        # At t_end (len >= 21): fail stop for cand0, pass stop for cand1 & cand2.
+        if len(projected_messages) >= 21:
+            if "Pending audit" in summary_msg:
+                return {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "loop",
+                        "type": "function",
+                        "function": {"name": "Bash", "arguments": json.dumps({"command": "echo recheck"})},
+                    }],
+                }, "tool_calls"
+            return {"role": "assistant", "content": "All deliverables verified."}, "stop"
+        # At trigger step 13: all candidates match reference `echo next-13`.
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "t1",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": json.dumps({"command": "echo next-13"})},
+            }],
+        }, "tool_calls"
+
+    accepted, records = extract_boundaries_for_trial(
+        bundle,
+        teacher_fn=multi_teacher,
+        token_counter=lambda s: len(s.split()),
+        cache=cache,
+        step_k=6,
+        teacher_candidates=3,
+        mode="probe",
+        filter_by_probe=True,
+        min_probe_adapted_score=6.0,
+        actor_probe_fn=selective_probe,
+    )
+    assert sorted(teacher_calls) == [0, 1, 2]
+    # 3 distinct candidates x (1 trigger + 1 stop) = 6 probe calls, ZERO duplicate re-probing of winner!
+    assert probe_calls == 6
+    assert len(accepted) == 1
+    assert accepted[0]["messages"][1]["content"] == cand2_summary
+    assert records[0]["selected_candidate_idx"] == 2
+    assert records[0]["candidates_evaluated"] == 3
+    assert records[0]["candidates_passed_hard_rules"] == 3
+    assert records[0]["probe"]["stop_check"]["passed"] is True
+    assert records[0]["probe"]["adapted_score"] == 10.0
+
+    # Reload cache from disk -> ZERO new teacher calls, identical winning sample!
+    calls_before = len(teacher_calls)
+    reloaded = CandidateCache(cache_path)
+    accepted_2, _ = extract_boundaries_for_trial(
+        bundle,
+        teacher_fn=multi_teacher,
+        token_counter=lambda s: len(s.split()),
+        cache=reloaded,
+        step_k=6,
+        teacher_candidates=3,
+        mode="probe",
+        filter_by_probe=True,
+        min_probe_adapted_score=6.0,
+        actor_probe_fn=selective_probe,
+    )
+    assert len(teacher_calls) == calls_before
+    assert accepted_2 == accepted
+
+
+def test_min_probe_adapted_score_and_hard_stop_check_filtering(tmp_path):
+    """min_probe_adapted_score admits partial-match triggers (>= threshold) while keeping stop_check mandatory."""
+    # Verify evaluate_probe_trigger + probe_trigger_passes on equivalent-ish Bash command.
+    ref_msg = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "r1",
+            "type": "function",
+            "function": {"name": "Bash", "arguments": json.dumps({"command": "python3 run.py output/report.csv"})},
+        }],
+    }
+    # Slight flag difference: binary action_match=False, adapted_score > 6.0 (same cmd & path!).
+    near_msg = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "p1",
+            "type": "function",
+            "function": {"name": "Bash", "arguments": json.dumps({"command": "python3 -u run.py ./output/report.csv"})},
+        }],
+    }
+    wrong_msg = {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [{
+            "id": "p2",
+            "type": "function",
+            "function": {"name": "Bash", "arguments": json.dumps({"command": "rm -rf other.xlsx"})},
+        }],
+    }
+    near_cmp = evaluate_probe_trigger(ref_msg, "tool_calls", near_msg, "tool_calls")
+    wrong_cmp = evaluate_probe_trigger(ref_msg, "tool_calls", wrong_msg, "tool_calls")
+    assert near_cmp["action_match"] is False
+    assert near_cmp["adapted_score"] >= 6.0
+    assert wrong_cmp["adapted_score"] < 6.0
+    # Default (min_probe_adapted_score=None) remains strict binary match (backward compatible).
+    assert probe_trigger_passes(near_cmp, min_probe_adapted_score=None) is False
+    # With threshold 6.0, near match passes while wrong action still fails.
+    assert probe_trigger_passes(near_cmp, min_probe_adapted_score=6.0) is True
+    assert probe_trigger_passes(wrong_cmp, min_probe_adapted_score=6.0) is False
+
+    # End-to-end: trigger passes via adapted_score >= 6.0, stop_check FAILS -> MUST be dropped!
+    trial_dir = _write_synthetic_trial(tmp_path / "runs", "channel-period-compare-L4-017", num_tool_turns=15)
+    # Replace step 13 reference command with a path-bearing command so near_msg gets adapted_score >= 6.0.
+    traj_path = trial_dir / "trial-trajectory.jsonl"
+    events = [json.loads(line) for line in traj_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    events[12]["assistant_message"] = ref_msg
+    traj_path.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+    bundle = load_trial_bundle(trial_dir)
+
+    def near_trigger_bad_stop(projected_messages, tools):
+        if len(projected_messages) >= 21:
+            return wrong_msg, "tool_calls"  # fails stop_check!
+        return near_msg, "tool_calls"
+
+    def near_trigger_good_stop(projected_messages, tools):
+        if len(projected_messages) >= 21:
+            return {"role": "assistant", "content": "Done."}, "stop"
+        return near_msg, "tool_calls"
+
+    acc_bad_stop, rec_bad_stop = extract_boundaries_for_trial(
+        bundle,
+        teacher_fn=lambda *_: {"summary": VALID_V2_SUMMARY, "finish_reason": "stop"},
+        token_counter=lambda s: len(s.split()),
+        cache=CandidateCache(None),
+        step_k=6,
+        mode="probe",
+        filter_by_probe=True,
+        min_probe_adapted_score=6.0,
+        actor_probe_fn=near_trigger_bad_stop,
+    )
+    assert acc_bad_stop == []
+    assert rec_bad_stop[0]["probe"]["trigger_passed"] is True
+    assert rec_bad_stop[0]["probe"]["adapted_score"] >= 6.0
+    assert rec_bad_stop[0]["probe"]["stop_check"]["passed"] is False
+
+    acc_good_stop, rec_good_stop = extract_boundaries_for_trial(
+        bundle,
+        teacher_fn=lambda *_: {"summary": VALID_V2_SUMMARY, "finish_reason": "stop"},
+        token_counter=lambda s: len(s.split()),
+        cache=CandidateCache(None),
+        step_k=6,
+        mode="probe",
+        filter_by_probe=True,
+        min_probe_adapted_score=6.0,
+        actor_probe_fn=near_trigger_good_stop,
+    )
+    assert len(acc_good_stop) == 1
+    assert rec_good_stop[0]["probe"]["trigger_passed"] is True
+    assert rec_good_stop[0]["probe"]["stop_check"]["passed"] is True
+
+
+def test_length_tightening_retry_feedback_and_student_prompt_invariance(tmp_path):
+    """Tightened max_summary_tokens instructs teacher concisely while keeping saved student prompt byte-identical."""
+    base_student = OFFICE_TASK_STATE_V2_PROMPT.format(conversation="[Step 1] ok")
+    # Default 1500 at attempt 0 returns byte-identical prompt.
+    assert _build_effective_teacher_prompt(base_student, 0, None, max_summary_tokens=1500) == base_student
+    # Tightened <1500 at attempt 0 appends teacher-only conciseness guidance.
+    tight_p0 = _build_effective_teacher_prompt(base_student, 0, None, max_summary_tokens=1100)
+    assert tight_p0.startswith(base_student)
+    assert "1100 tokens" in tight_p0
+    assert "Open discrepancies" in tight_p0
+    # Retry prompt mentions exact token cap, paths, config/rule values, verified checks, and Open discrepancies: None.
+    retry_p1 = _build_effective_teacher_prompt(
+        base_student, 1, ["summary_too_long:1250>1100"], max_summary_tokens=1100,
+    )
+    assert "1100 tokens" in retry_p1
+    assert "exact file paths" in retry_p1
+    assert "config/rule values" in retry_p1
+    assert "verified checks" in retry_p1
+    assert "`- None.` under Open discrepancies" in retry_p1
+
+    # Verify make_teacher_callable forwards tightened prompt & candidate temperature variation while saved X_t is untouched.
+    sent_bodies: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        def complete(self, body: dict[str, Any]) -> dict[str, Any]:
+            sent_bodies.append(body)
+            summary = (
+                VALID_V2_SUMMARY + (" extra" * 80)
+                if len(sent_bodies) == 1
+                else VALID_V2_SUMMARY
+            )
+            return {
+                "choices": [{"message": {"content": summary}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+                "_latency_ms": 10,
+            }
+
+    trial_dir = _write_synthetic_trial(tmp_path / "runs", "trade-pnl-positions-L4-007", num_tool_turns=14)
+    bundle = load_trial_bundle(trial_dir)
+    teacher_fn = make_teacher_callable(
+        _FakeClient(),  # type: ignore[arg-type]
+        temperature=0.2,
+        max_summary_tokens=80,
+    )
+    accepted, records = extract_boundaries_for_trial(
+        bundle,
+        teacher_fn=teacher_fn,
+        token_counter=lambda s: len(s.split()),
+        cache=CandidateCache(None),
+        step_k=6,
+        max_summary_tokens=80,
+        max_retries_on_filter=1,
+    )
+    assert len(sent_bodies) == 2
+    assert "Conciseness note:" in sent_bodies[0]["messages"][0]["content"]
+    assert "Correction notice:" in sent_bodies[1]["messages"][0]["content"]
+    assert "80 tokens" in sent_bodies[1]["messages"][0]["content"]
+    assert len(accepted) == 1
+    # Saved student input X_t MUST NOT contain teacher-only notes!
+    saved_user_prompt = accepted[0]["messages"][0]["content"]
+    assert "Conciseness note:" not in saved_user_prompt
+    assert "Correction notice:" not in saved_user_prompt
+    assert saved_user_prompt.startswith(OFFICE_TASK_STATE_V2_PROMPT.split("{conversation}")[0])
+    assert records[0]["attempts"][0]["passed"] is False
+    assert records[0]["attempts"][1]["passed"] is True
+
+
+def test_workers_concurrent_execution_matches_serial_and_preserves_cache_and_env(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    sentinel_traj = tmp_path / "should-not-exist-parallel.jsonl"
+    monkeypatch.setenv("WB_OFFICE_TRAJECTORY_LOG", str(sentinel_traj))
+
+    run_root = tmp_path / "stage1-parallel"
+    task_ids = [
+        "trade-pnl-positions-L4-007",
+        "news-event-multifile-extract-L4-013",
+        "calendar-dida-sync-state",
+        "channel-period-compare-L4-017",
+    ]
+    for tid in task_ids:
+        _write_synthetic_trial(run_root, tid, num_tool_turns=15, reward=0.95)
+
+    active_lock = threading.Lock()
+    active_count = 0
+    peak_active = 0
+
+    def slow_teacher(student_prompt, boundary_seq, prompt_hash, attempt, prev_reasons, *, candidate_idx=0):
+        nonlocal active_count, peak_active
+        with active_lock:
+            active_count += 1
+            peak_active = max(peak_active, active_count)
+        try:
+            time.sleep(0.02)
+            # Candidate 1 is shorter than candidate 0 so candidate 1 wins deterministically.
+            text = (
+                VALID_V2_SUMMARY.replace("120 entries", f"120 entries seq {boundary_seq} detail extra words")
+                if candidate_idx == 0
+                else VALID_V2_SUMMARY.replace("120 entries", f"seq {boundary_seq}")
+            )
+            return {"summary": text, "finish_reason": "stop", "prompt_tokens": 100, "completion_tokens": 30}
+        finally:
+            with active_lock:
+                active_count -= 1
+
+    def fast_probe(projected_messages, tools):
+        time.sleep(0.01)
+        if len(projected_messages) >= 21:
+            return {"role": "assistant", "content": "Done."}, "stop"
+        return {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "p1",
+                "type": "function",
+                "function": {"name": "Bash", "arguments": json.dumps({"command": "echo next-13"})},
+            }],
+        }, "tool_calls"
+
+    out_serial = tmp_path / "out_serial"
+    res_serial = build_sft_dataset(
+        run_dirs=[run_root],
+        output_dir=out_serial,
+        teacher_fn=slow_teacher,
+        token_counter=lambda s: len(s.split()),
+        tokenizer_source="test:word",
+        mode="probe",
+        filter_by_probe=True,
+        min_probe_adapted_score=6.0,
+        teacher_candidates=2,
+        probe_limit=0,
+        val_task_count=1,
+        actor_probe_fn=fast_probe,
+        workers=1,
+    )
+
+    peak_active = 0
+    out_parallel = tmp_path / "out_parallel"
+    res_parallel = build_sft_dataset(
+        run_dirs=[run_root],
+        output_dir=out_parallel,
+        teacher_fn=slow_teacher,
+        token_counter=lambda s: len(s.split()),
+        tokenizer_source="test:word",
+        mode="probe",
+        filter_by_probe=True,
+        min_probe_adapted_score=6.0,
+        teacher_candidates=2,
+        probe_limit=0,
+        val_task_count=1,
+        actor_probe_fn=fast_probe,
+        workers=6,
+    )
+
+    assert peak_active >= 2
+    assert not sentinel_traj.exists()
+    import os
+    assert os.environ.get("WB_OFFICE_TRAJECTORY_LOG") == str(sentinel_traj)
+
+    # Train, val, and boundary_audit outputs MUST be byte-identical between workers=1 and workers=6!
+    for fname in ("sft_train.jsonl", "sft_val.jsonl", "boundary_audit.jsonl"):
+        assert (out_parallel / fname).read_text(encoding="utf-8") == (out_serial / fname).read_text(encoding="utf-8")
+
+    # Cache written concurrently must parse cleanly with zero truncated/corrupted lines.
+    reloaded = CandidateCache(out_parallel / "teacher_cache.jsonl")
+    assert reloaded.truncated_lines_skipped == 0
+    assert res_parallel["qc"]["splits"]["train_count"] == res_serial["qc"]["splits"]["train_count"]
+
+    # Provenance verification from train_comem_sft.py succeeds on v2 parallel output!
+    train_rows, train_sha = load_sft_jsonl_with_sha256(out_parallel / "sft_train.jsonl")
+    val_rows, val_sha = load_sft_jsonl_with_sha256(out_parallel / "sft_val.jsonl")
+    verify_training_provenance(
+        out_parallel / "provenance.json",
+        train_file=out_parallel / "sft_train.jsonl",
+        val_file=out_parallel / "sft_val.jsonl",
+        train_records=train_rows,
+        val_records=val_rows,
+        train_sha256=train_sha,
+        val_sha256=val_sha,
+    )
+
+
+def test_train_comem_sft_merged_output_overwrite_guard(tmp_path):
+    """train_comem_sft.py refuses to clobber an existing non-empty merged checkpoint (e.g. v1) unless --overwrite-merged."""
+    fresh_v2 = tmp_path / "qwen35-4b-merged-v2"
+    assert_merged_output_safe(fresh_v2, overwrite_merged=False)
+
+    empty_v2 = tmp_path / "empty-v2"
+    empty_v2.mkdir()
+    assert_merged_output_safe(empty_v2, overwrite_merged=False)
+
+    existing_v1 = tmp_path / "qwen35-4b-merged-v1"
+    existing_v1.mkdir()
+    (existing_v1 / "config.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(FileExistsError, match="refusing to clobber existing checkpoint"):
+        assert_merged_output_safe(existing_v1, overwrite_merged=False)
+    # Explicit overwrite_merged=True is allowed.
+    assert_merged_output_safe(existing_v1, overwrite_merged=True)
+
+    # Non-directory path fails closed.
+    bad_file = tmp_path / "not-a-dir"
+    bad_file.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="not a directory"):
+        assert_merged_output_safe(bad_file, overwrite_merged=True)
+
 
 

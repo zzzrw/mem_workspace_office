@@ -8,8 +8,9 @@ Supports:
 - ``--dry-run-steps 10`` peak VRAM/RAM benchmark on longest sequences.
 - Full bf16 LoRA training (``r=16, alpha=32``, ``q/k/v/o/gate/up/down_proj``,
   gradient checkpointing, cosine LR, best-val checkpoint selection).
-- LoRA merge to ``/data4/zrw/comem_office_sft/qwen35-4b-merged-v1/`` with
-  tokenizer/template copy and HF forward-pass sanity check.
+- LoRA merge to ``--merged-output-dir`` (e.g. ``/data4/zrw/comem_office_sft/qwen35-4b-merged-v2/``)
+  with non-empty directory overwrite protection, tokenizer/template copy, and HF
+  forward-pass sanity check.
 """
 
 from __future__ import annotations
@@ -82,6 +83,7 @@ class SftConfig:
     gradient_checkpointing: bool = True
     dry_run_steps: int = 0
     skip_overlong: bool = False
+    overwrite_merged: bool = False
 
 
 def load_sft_jsonl_with_sha256(path: Path) -> tuple[list[dict[str, Any]], str]:
@@ -312,6 +314,22 @@ def verify_training_provenance(
                     f"Unbound {split_name} record {row.get('id')!r}: "
                     f"(task_id={pair[0]!r}, source_trajectory_sha256={pair[1]!r}) not in provenance.json sources"
                 )
+
+
+def assert_merged_output_safe(
+    merged_dir: Path,
+    *,
+    overwrite_merged: bool = False,
+) -> None:
+    """Fail closed before training if merged_output_dir already contains files and overwrite is disabled."""
+    if merged_dir.exists() and not merged_dir.is_dir():
+        raise ValueError(f"merged_output_dir exists and is not a directory: {merged_dir}")
+    if merged_dir.is_dir() and any(merged_dir.iterdir()) and not overwrite_merged:
+        raise FileExistsError(
+            f"Merged output directory {merged_dir} already exists and is non-empty; "
+            "refusing to clobber existing checkpoint (pass a fresh --merged-output-dir "
+            "such as /data4/zrw/comem_office_sft/qwen35-4b-merged-v2 or --overwrite-merged)."
+        )
 
 
 def resolve_provenance_path(
@@ -592,6 +610,11 @@ def run_training(config: SftConfig, *, provenance_path: Path | None = None) -> d
     else:
         val_records, val_sha256 = [], None
     assert_disjoint_splits(train_records, val_records)
+    if config.dry_run_steps == 0:
+        assert_merged_output_safe(
+            Path(config.merged_output_dir),
+            overwrite_merged=config.overwrite_merged,
+        )
     if provenance_path is not None:
         verify_training_provenance(
             provenance_path,
@@ -909,6 +932,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--dry-run-steps", type=int, default=0)
     parser.add_argument("--skip-overlong", action="store_true")
+    parser.add_argument("--overwrite-merged", action="store_true",
+                        help="Allow overwriting a non-empty --merged-output-dir")
     parser.add_argument("--no-gradient-checkpointing", action="store_true")
     args = parser.parse_args(argv)
 
@@ -932,6 +957,7 @@ def main(argv: list[str] | None = None) -> int:
         gradient_checkpointing=not args.no_gradient_checkpointing,
         dry_run_steps=args.dry_run_steps,
         skip_overlong=args.skip_overlong,
+        overwrite_merged=args.overwrite_merged,
     )
 
     prov_path = resolve_provenance_path(
