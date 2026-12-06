@@ -1232,10 +1232,11 @@ def _ddp_worker_entry(
     config: VllmGrpoConfig = payload["config"]
     physical_gpu = config.topology.train_gpus[rank]
     local_dev_idx = physical_to_torch_device_index(physical_gpu)
+    os.environ["LOCAL_RANK"] = str(local_dev_idx)
     torch.cuda.set_device(local_dev_idx)
     device = torch.device(f"cuda:{local_dev_idx}")
 
-    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+    dist.init_process_group(backend="nccl", rank=rank, world_size=world_size, device_id=device)
     try:
         _execute_vllm_grpo_loop(
             rank=rank,
