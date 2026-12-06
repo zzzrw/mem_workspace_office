@@ -185,9 +185,11 @@ def test_main_dry_run_and_mocked_execution(tmp_path, monkeypatch, capsys):
     dry_payload = json.loads(capsys.readouterr().out)
     assert len(dry_payload["groups"]) == 2
 
-    def fake_subprocess_run(cmd, **_kwargs):
+    def fake_popen(cmd, **_kwargs):
         out_idx = cmd.index("--output") + 1
         out_dir = Path(cmd[out_idx])
+        (out_dir / "strict-audit.jsonl").write_text('{"status": "ok"}\n', encoding="utf-8")
+        (out_dir / "trial-trajectory.jsonl").write_text('{"event": "actor_step"}\n', encoding="utf-8")
         (out_dir / "report.json").write_text(json.dumps({
             "passed": True,
             "scored": True,
@@ -207,9 +209,20 @@ def test_main_dry_run_and_mocked_execution(tmp_path, monkeypatch, capsys):
             "timing": {"actor_latency_ms_total": 1000, "trial_wall_time_ms": 2000},
             "termination_details": {"actor_calls": 10},
         }), encoding="utf-8")
-        return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+        class _FakeProc:
+            def wait(self, timeout=None):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     rc2 = eval_mod.main([
         "--run-dir", str(run_dir),
         "--groups", "full", "obs_masking_m6",
@@ -309,7 +322,7 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
     archive_root = tmp_path / "external_data3" / "eval1"
     attempts = {"task-1": 0}
 
-    def fake_subprocess_run(cmd, **_kwargs):
+    def fake_popen(cmd, **_kwargs):
         out_dir = Path(cmd[cmd.index("--output") + 1])
         tid = cmd[cmd.index("--task-id") + 1]
         attempts[tid] = attempts.get(tid, 0) + 1
@@ -320,6 +333,8 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
         (out_dir / "harness-root" / "bin" / "cbc").write_text("x", encoding="utf-8")
         (staged_root / rid).mkdir()
         (staged_root / rid / "tmp.txt").write_text("staged", encoding="utf-8")
+        (out_dir / "strict-audit.jsonl").write_text('{"status": "ok", "prompt_tokens": 1500}\n', encoding="utf-8")
+        (out_dir / "trial-trajectory.jsonl").write_text('{"event": "actor_step"}\n', encoding="utf-8")
 
         # First attempt of task-1 fails; second passes.
         passed = attempts[tid] >= 2
@@ -345,9 +360,21 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
             },
             "timing": {"actor_latency_ms_total": 800, "trial_wall_time_ms": 1200},
         }), encoding="utf-8")
-        return SimpleNamespace(returncode=0 if passed else 1)
+        rc = 0 if passed else 1
 
-    monkeypatch.setattr(subprocess, "run", fake_subprocess_run)
+        class _FakeProc:
+            def wait(self, timeout=None):
+                return rc
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        return _FakeProc()
+
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
 
     staging_dir = fake_repo / "runs" / "stage-group1"
     rc1 = eval_mod.main([
@@ -359,12 +386,22 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
     assert rc1 == 0
     archived_trial = archive_root / "full" / "full" / "workbuddy-office-strict-single-full-task-1"
     assert (archived_trial / "report.json").is_file()
+    assert (archived_trial / ".archive-complete.json").is_file()
     assert not (archived_trial / "harness-rootfs.tar").exists()
     assert not (archived_trial / "harness-root").exists()
     assert not (staged_root / "strict-single-0001").exists()
     assert not (staging_dir / "full" / "workbuddy-office-strict-single-full-task-1").exists()
 
-    # Resume with new group + memory config should retry failed task-1 AND update memory_model metadata
+    # Without --resume, refusing to overwrite existing archive
+    with pytest.raises(RuntimeError, match="Refusing to overwrite existing archive"):
+        eval_mod.main([
+            "--run-dir", str(staging_dir),
+            "--archive-dir", str(archive_root / "full"),
+            "--groups", "full",
+            "--tasks", "task-1",
+        ])
+
+    # Resume retries failed task-1 and atomically updates archive
     rc2 = eval_mod.main([
         "--run-dir", str(staging_dir),
         "--archive-dir", str(archive_root / "full"),
@@ -378,7 +415,7 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
     assert s1["groups"]["full"]["aggregate"]["passed_count"] == 1
     assert s1["groups"]["full"]["tasks"]["task-1"]["run_dir"] == str(archived_trial)
 
-    # Resuming again reuses the passed report without rerunning subprocess
+    # Resuming again reuses the passed + .archive-complete.json report without rerunning
     rc3 = eval_mod.main([
         "--run-dir", str(staging_dir),
         "--archive-dir", str(archive_root / "full"),
@@ -388,6 +425,30 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
     ])
     assert rc3 == 0
     assert attempts["task-1"] == 2
+
+    # Mismatched --max-turns on --resume must fail
+    with pytest.raises(ValueError, match="Refusing --resume with mismatched"):
+        eval_mod.main([
+            "--run-dir", str(staging_dir),
+            "--archive-dir", str(archive_root / "full"),
+            "--groups", "full",
+            "--tasks", "task-1",
+            "--max-turns", "30",
+            "--resume",
+        ])
+
+    # Removing .archive-complete.json causes --resume to treat destination as incomplete and retry
+    (archived_trial / ".archive-complete.json").unlink()
+    rc4 = eval_mod.main([
+        "--run-dir", str(staging_dir),
+        "--archive-dir", str(archive_root / "full"),
+        "--groups", "full",
+        "--tasks", "task-1",
+        "--resume",
+    ])
+    assert rc4 == 0
+    assert attempts["task-1"] == 3
+    assert (archived_trial / ".archive-complete.json").is_file()
 
     # Second group summary to test --merge-summaries & memory metadata preservation
     second_summary_path = archive_root / "acon" / "summary.json"
@@ -415,8 +476,8 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
                 "name": "acon_o16k_h48k_r4",
                 "baseline": "acon",
                 "extra_args": [],
-                "tasks": {},
-                "aggregate": eval_mod.aggregate_group_metrics([]),
+                "tasks": {"task-1": s1["groups"]["full"]["tasks"]["task-1"]},
+                "aggregate": s1["groups"]["full"]["aggregate"],
             }
         },
     }), encoding="utf-8")
@@ -432,3 +493,80 @@ def test_cleanup_archive_resume_retry_and_merge(tmp_path, monkeypatch):
     assert merged["config"]["memory_model"] == "qwen35-4b"
     assert merged["status"] == "completed"
     assert (merged_out / "comparison.md").is_file()
+
+
+def test_safety_checks_graceful_timeout_and_unscored_audit_recovery(tmp_path, monkeypatch):
+    fake_repo = tmp_path / "repo"
+    (fake_repo / "runs").mkdir(parents=True)
+    monkeypatch.setattr(eval_mod, "REPO", fake_repo)
+    monkeypatch.setattr(eval_mod, "PYTHON", fake_repo / ".venv-office/bin/python")
+
+    # Overlapping staging and archive roots must fail closed
+    with pytest.raises(ValueError, match="non-overlapping"):
+        eval_mod.main([
+            "--run-dir", str(fake_repo / "runs" / "same"),
+            "--archive-dir", str(fake_repo / "runs" / "same"),
+            "--groups", "full",
+            "--tasks", "task-1",
+        ])
+
+    # Unscored report excludes verifier reward from reward mean; missing actor_usage recovers from audit
+    tdir = tmp_path / "unscored-trial"
+    tdir.mkdir()
+    (tdir / "strict-audit.jsonl").write_text(
+        json.dumps({
+            "status": "ok",
+            "prompt_tokens": 500,
+            "completion_tokens": 40,
+            "prompt_cache_hit_tokens": 400,
+            "prompt_cache_miss_tokens": 100,
+            "actor_latency_ms": 250,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    unscored_rec = eval_mod.extract_task_record(
+        group_name="full",
+        baseline="full",
+        task_id="t-unscored",
+        run_dir=tdir,
+        report={
+            "passed": False,
+            "scored": False,
+            "scores": [{"reward": 1.0}],
+            "strict_audit": {"all_strict": False},
+        },
+    )
+    assert unscored_rec["reward"] is None
+    assert unscored_rec["prompt_tokens"] == 500
+    assert unscored_rec["usage_complete"] is True
+    assert unscored_rec["max_prompt_tokens"] == 500
+
+    # Graceful timeout calls terminate() before returning on wait()
+    calls = []
+
+    class _TimeoutProc:
+        def __init__(self):
+            self.wait_calls = 0
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            calls.append(("wait", timeout))
+            if self.wait_calls == 1:
+                raise subprocess.TimeoutExpired(cmd="x", timeout=timeout)
+            return -15
+
+        def terminate(self):
+            calls.append(("terminate", None))
+
+        def kill(self):
+            calls.append(("kill", None))
+
+    monkeypatch.setattr(subprocess, "Popen", lambda *args, **kwargs: _TimeoutProc())
+    log_file = tmp_path / "timeout.log"
+    with log_file.open("wb") as stream:
+        rc, timed_out, killed = eval_mod._run_subprocess_with_graceful_timeout(
+            ["cmd"], cwd=tmp_path, env={}, log_stream=stream, timeout=1.0, term_grace_sec=5.0,
+        )
+    assert timed_out is True and killed is False and rc == -15
+    assert ("terminate", None) in calls
+    assert ("kill", None) not in calls

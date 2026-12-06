@@ -16,6 +16,7 @@ import datetime as dt
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import subprocess
@@ -282,6 +283,7 @@ def build_trial_env(
     env["WB_OFFICE_UPSTREAM_URL"] = upstream_url
     env["WB_OFFICE_DEEPSEEK_MODEL"] = actor_model
     env["WB_OFFICE_API_KEY_ENV"] = api_key_env
+    env["WB_OFFICE_ACTOR_FINISH_GUIDANCE"] = "0"
     if group["baseline"] in {"acon", "acm"}:
         if not memory_base_url or not memory_model or not memory_api_key:
             raise RuntimeError(
@@ -295,12 +297,28 @@ def build_trial_env(
     return env
 
 
-def _peak_prompt_stats_from_audit(run_dir: Path) -> tuple[int, float]:
-    """Compute (max_prompt_tokens, mean_prompt_tokens_per_call) from ``strict-audit.jsonl``."""
+def _audit_usage_fallback(run_dir: Path) -> dict[str, Any]:
+    """Recover prompt/cache/latency/peak stats from ``strict-audit.jsonl`` when needed."""
     audit_path = run_dir / "strict-audit.jsonl"
     if not audit_path.is_file():
-        return 0, 0.0
-    vals: list[int] = []
+        return {
+            "ok_calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cache_hit_tokens": 0,
+            "cache_miss_tokens": 0,
+            "max_prompt_tokens": 0,
+            "mean_prompt_tokens_per_call": 0.0,
+            "actor_latency_ms_total": 0,
+            "usage_complete": False,
+        }
+    ok_rows = 0
+    prompt_vals: list[int] = []
+    comp_tok = 0
+    hit_tok = 0
+    miss_tok = 0
+    lat_ms = 0
+    cache_split_calls = 0
     try:
         for raw_line in audit_path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
@@ -312,14 +330,48 @@ def _peak_prompt_stats_from_audit(run_dir: Path) -> tuple[int, float]:
                 continue
             if not isinstance(row, dict) or row.get("status") != "ok":
                 continue
+            ok_rows += 1
             pt = row.get("prompt_tokens")
+            ct = row.get("completion_tokens")
+            ht = row.get("prompt_cache_hit_tokens")
+            mt = row.get("prompt_cache_miss_tokens")
+            lt = row.get("actor_latency_ms")
             if isinstance(pt, int) and not isinstance(pt, bool):
-                vals.append(pt)
+                prompt_vals.append(pt)
+            if isinstance(ct, int) and not isinstance(ct, bool):
+                comp_tok += ct
+            if isinstance(ht, int) and not isinstance(ht, bool):
+                hit_tok += ht
+            if isinstance(mt, int) and not isinstance(mt, bool):
+                miss_tok += mt
+            if isinstance(lt, int) and not isinstance(lt, bool):
+                lat_ms += lt
+            if (
+                isinstance(pt, int) and not isinstance(pt, bool)
+                and isinstance(ht, int) and not isinstance(ht, bool)
+                and isinstance(mt, int) and not isinstance(mt, bool)
+            ):
+                cache_split_calls += 1
     except OSError:
-        return 0, 0.0
-    if not vals:
-        return 0, 0.0
-    return max(vals), round(sum(vals) / len(vals), 1)
+        pass
+    prompt_tok = sum(prompt_vals)
+    return {
+        "ok_calls": ok_rows,
+        "prompt_tokens": prompt_tok,
+        "completion_tokens": comp_tok,
+        "cache_hit_tokens": hit_tok,
+        "cache_miss_tokens": miss_tok,
+        "max_prompt_tokens": max(prompt_vals) if prompt_vals else 0,
+        "mean_prompt_tokens_per_call": round(prompt_tok / len(prompt_vals), 1) if prompt_vals else 0.0,
+        "actor_latency_ms_total": lat_ms,
+        "usage_complete": bool(ok_rows) and cache_split_calls == ok_rows,
+    }
+
+
+def _peak_prompt_stats_from_audit(run_dir: Path) -> tuple[int, float]:
+    """Compute (max_prompt_tokens, mean_prompt_tokens_per_call) from ``strict-audit.jsonl``."""
+    fb = _audit_usage_fallback(run_dir)
+    return int(fb["max_prompt_tokens"]), float(fb["mean_prompt_tokens_per_call"])
 
 
 def extract_task_record(
@@ -335,7 +387,9 @@ def extract_task_record(
     """Extract normalized per-task metrics from ``run_single_strict``'s ``report.json``."""
     scores = report.get("scores")
     first_score = scores[0] if isinstance(scores, list) and scores and isinstance(scores[0], dict) else {}
-    reward = first_score.get("reward")
+    raw_reward = first_score.get("reward")
+    scored = bool(report.get("scored"))
+    reward = float(raw_reward) if (scored and isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool)) else None
     actor_usage = report.get("actor_usage") if isinstance(report.get("actor_usage"), dict) else {}
     termination = report.get("termination_details") if isinstance(report.get("termination_details"), dict) else {}
     timing = report.get("timing") if isinstance(report.get("timing"), dict) else {}
@@ -343,26 +397,50 @@ def extract_task_record(
     docker_info = report.get("docker") if isinstance(report.get("docker"), dict) else {}
     mem = report.get("memory_metrics") if isinstance(report.get("memory_metrics"), dict) else {}
 
-    prompt_tokens = int(actor_usage.get("prompt_tokens", 0) or 0)
-    completion_tokens = int(actor_usage.get("completion_tokens", 0) or 0)
-    hit_tokens = int(actor_usage.get("cache_hit_tokens", 0) or 0)
-    miss_tokens = int(actor_usage.get("cache_miss_tokens", 0) or 0)
+    audit_fb: dict[str, Any] | None = None
+    if not actor_usage or not isinstance(actor_usage.get("max_prompt_tokens"), int):
+        audit_fb = _audit_usage_fallback(run_dir)
+
+    if actor_usage:
+        prompt_tokens = int(actor_usage.get("prompt_tokens", 0) or 0)
+        completion_tokens = int(actor_usage.get("completion_tokens", 0) or 0)
+        hit_tokens = int(actor_usage.get("cache_hit_tokens", 0) or 0)
+        miss_tokens = int(actor_usage.get("cache_miss_tokens", 0) or 0)
+        usage_complete = (
+            bool(actor_usage["usage_complete"])
+            if "usage_complete" in actor_usage
+            else (prompt_tokens > 0 and hit_tokens + miss_tokens == prompt_tokens)
+        )
+        cache_hit_rate = actor_usage.get("cache_hit_rate")
+    else:
+        assert audit_fb is not None
+        prompt_tokens = int(audit_fb["prompt_tokens"])
+        completion_tokens = int(audit_fb["completion_tokens"])
+        hit_tokens = int(audit_fb["cache_hit_tokens"])
+        miss_tokens = int(audit_fb["cache_miss_tokens"])
+        usage_complete = bool(audit_fb["usage_complete"])
+        cache_hit_rate = round(hit_tokens / prompt_tokens, 4) if (prompt_tokens > 0 and usage_complete) else None
+
     effective_cost_units = round(miss_tokens + 0.1 * hit_tokens, 2)
 
     actor_calls = termination.get("actor_calls")
     if actor_calls is None:
-        actor_calls = actor_usage.get("ok_calls", 0)
+        actor_calls = actor_usage.get("ok_calls") if actor_usage else (audit_fb["ok_calls"] if audit_fb else 0)
     actor_calls = int(actor_calls or 0)
 
     max_prompt_tokens = actor_usage.get("max_prompt_tokens")
     mean_prompt_per_call = actor_usage.get("mean_prompt_tokens_per_call")
     if not isinstance(max_prompt_tokens, int) or isinstance(max_prompt_tokens, bool):
-        audit_max, audit_mean = _peak_prompt_stats_from_audit(run_dir)
-        max_prompt_tokens = audit_max
+        assert audit_fb is not None
+        max_prompt_tokens = audit_fb["max_prompt_tokens"]
         if not isinstance(mean_prompt_per_call, (int, float)) or isinstance(mean_prompt_per_call, bool):
-            mean_prompt_per_call = audit_mean
+            mean_prompt_per_call = audit_fb["mean_prompt_tokens_per_call"]
     elif not isinstance(mean_prompt_per_call, (int, float)) or isinstance(mean_prompt_per_call, bool):
         mean_prompt_per_call = round(prompt_tokens / actor_calls, 1) if actor_calls > 0 else 0.0
+
+    actor_latency_ms_total = int(timing.get("actor_latency_ms_total", 0) or 0)
+    if actor_latency_ms_total == 0 and audit_fb is not None and not actor_usage:
+        actor_latency_ms_total = int(audit_fb["actor_latency_ms_total"])
 
     return {
         "group": group_name,
@@ -375,11 +453,11 @@ def extract_task_record(
         "returncode": returncode,
         "timed_out": timed_out,
         "passed": bool(report.get("passed")),
-        "scored": bool(report.get("scored")),
+        "scored": scored,
         "normal_termination": bool(report.get("normal_termination")),
         "actor_finish_reason": report.get("actor_finish_reason"),
         "harbor_exception": termination.get("harbor_exception"),
-        "reward": float(reward) if isinstance(reward, (int, float)) else None,
+        "reward": reward,
         "tests_passed": first_score.get("tests_passed"),
         "tests_total": first_score.get("tests_total"),
         "strict_audit_passed": bool(strict_audit.get("all_strict")),
@@ -389,7 +467,8 @@ def extract_task_record(
         "completion_tokens": completion_tokens,
         "cache_hit_tokens": hit_tokens,
         "cache_miss_tokens": miss_tokens,
-        "cache_hit_rate": actor_usage.get("cache_hit_rate"),
+        "cache_hit_rate": cache_hit_rate,
+        "usage_complete": usage_complete,
         "max_prompt_tokens": int(max_prompt_tokens),
         "mean_prompt_tokens_per_call": float(mean_prompt_per_call),
         "effective_input_cost_units": effective_cost_units,
@@ -407,7 +486,7 @@ def extract_task_record(
         "memory_latency_ms_total": int(mem.get("memory_latency_ms_total", 0) or 0),
         "memory_failure_count": int(mem.get("memory_failure_count", 0) or 0),
         "memory_metrics": mem or None,
-        "actor_latency_ms_total": int(timing.get("actor_latency_ms_total", 0) or 0),
+        "actor_latency_ms_total": actor_latency_ms_total,
         "trial_wall_time_ms": int(timing.get("trial_wall_time_ms", 0) or 0),
         "error": report.get("error"),
     }
@@ -447,6 +526,7 @@ def aggregate_group_metrics(task_records: list[dict[str, Any]]) -> dict[str, Any
         "tasks_total": len(task_records),
         "passed_count": sum(1 for r in task_records if r.get("passed")),
         "scored_count": sum(1 for r in task_records if r.get("scored")),
+        "usage_complete_count": sum(1 for r in task_records if r.get("usage_complete")),
         "normal_termination_count": sum(1 for r in task_records if r.get("normal_termination")),
         "mean_reward": round(sum(rewards) / len(rewards), 5) if rewards else None,
         "total_actor_calls": sum(int(r.get("actor_calls", 0) or 0) for r in task_records),
@@ -647,12 +727,123 @@ def _atomic_write_text(path: Path, text: str) -> None:
     os.replace(tmp_name, path)
 
 
-def _is_reusable_report(report: dict[str, Any]) -> bool:
-    return bool(
+def _is_reusable_report(
+    report: dict[str, Any],
+    trial_dir: Path,
+    *,
+    require_archive_marker: bool = False,
+) -> bool:
+    if not (
         report.get("passed")
         and report.get("scored")
         and (report.get("strict_audit") or {}).get("all_strict")
+        and (trial_dir / "strict-audit.jsonl").is_file()
+        and (trial_dir / "trial-trajectory.jsonl").is_file()
+    ):
+        return False
+    if require_archive_marker and not (trial_dir / ".archive-complete.json").is_file():
+        return False
+    return True
+
+
+def _validate_non_overlapping_roots(run_dir: Path, archive_dir: Path) -> None:
+    if (
+        archive_dir == run_dir
+        or archive_dir.is_relative_to(run_dir)
+        or run_dir.is_relative_to(archive_dir)
+    ):
+        raise ValueError(
+            f"--archive-dir and --run-dir must be distinct and non-overlapping: "
+            f"run_dir={run_dir}, archive_dir={archive_dir}"
+        )
+
+
+def _publish_trial_to_archive(
+    *,
+    staging_trial_dir: Path,
+    staging_log_path: Path,
+    archive_trial_dir: Path,
+    archive_log_path: Path,
+    group_name: str,
+    task_id: str,
+    resume: bool,
+    cleanup_applied: bool,
+) -> None:
+    if archive_trial_dir.exists() and not resume:
+        raise RuntimeError(
+            f"Refusing to overwrite existing archive directory without --resume: {archive_trial_dir}"
+        )
+    archive_trial_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dest = archive_trial_dir.parent / f".tmp-{task_id}-{secrets.token_hex(6)}"
+    backup_dest = None
+    try:
+        shutil.copytree(staging_trial_dir, tmp_dest, symlinks=True)
+        for required_name in ("report.json", "strict-audit.jsonl", "trial-trajectory.jsonl"):
+            if (staging_trial_dir / required_name).is_file() and not (tmp_dest / required_name).is_file():
+                raise RuntimeError(f"Archived bundle verification failed: missing {required_name}")
+        _atomic_write_text(
+            tmp_dest / ".archive-complete.json",
+            json.dumps({
+                "group": group_name,
+                "task_id": task_id,
+                "archived_at": _ts(),
+                "cleanup_applied": cleanup_applied,
+            }, indent=2) + "\n",
+        )
+        if staging_log_path.is_file():
+            tmp_log = archive_log_path.parent / f".{archive_log_path.name}.{secrets.token_hex(6)}.tmp"
+            shutil.copyfile(staging_log_path, tmp_log)
+            os.replace(tmp_log, archive_log_path)
+
+        if archive_trial_dir.exists():
+            backup_dest = archive_trial_dir.parent / f".bak-{task_id}-{secrets.token_hex(6)}"
+            os.replace(archive_trial_dir, backup_dest)
+        os.replace(tmp_dest, archive_trial_dir)
+    except BaseException:
+        if backup_dest is not None and backup_dest.exists() and not archive_trial_dir.exists():
+            os.replace(backup_dest, archive_trial_dir)
+        _safe_rmtree(tmp_dest)
+        raise
+    else:
+        if backup_dest is not None:
+            _safe_rmtree(backup_dest)
+        _safe_rmtree(staging_trial_dir)
+        if staging_log_path.is_file():
+            staging_log_path.unlink(missing_ok=True)
+
+
+def _run_subprocess_with_graceful_timeout(
+    cmd: list[str],
+    *,
+    cwd: Path,
+    env: dict[str, str],
+    log_stream: Any,
+    timeout: float,
+    term_grace_sec: float = 90.0,
+) -> tuple[int, bool, bool]:
+    """Run ``cmd``, sending SIGTERM before SIGKILL on timeout so child cleanup can finish."""
+    proc = subprocess.Popen(
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=log_stream,
+        stderr=subprocess.STDOUT,
     )
+    timed_out = False
+    killed = False
+    try:
+        returncode = proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.terminate()
+        try:
+            returncode = proc.wait(timeout=term_grace_sec)
+        except subprocess.TimeoutExpired:
+            killed = True
+            proc.kill()
+            proc.wait(timeout=10)
+            returncode = -1
+    return returncode, timed_out, killed
 
 
 def _run_one_trial(
@@ -676,32 +867,65 @@ def _run_one_trial(
     cleanup_harness_export: bool = False,
 ) -> dict[str, Any]:
     staging_trial_dir = trial_output_dir(run_dir, group["name"], task_id)
+    staging_log_path = run_dir / group["name"] / f"{task_id}.runner.log"
     archive_trial_dir = trial_output_dir(archive_dir, group["name"], task_id) if archive_dir is not None else None
+    archive_log_path = (archive_dir / group["name"] / f"{task_id}.runner.log") if archive_dir is not None else staging_log_path
+
+    if archive_trial_dir is not None and not resume and archive_trial_dir.exists():
+        raise RuntimeError(
+            f"Refusing to overwrite existing archive directory without --resume: {archive_trial_dir}"
+        )
 
     if resume:
-        candidates = (
-            [archive_trial_dir, staging_trial_dir]
-            if archive_trial_dir is not None
-            else [staging_trial_dir]
-        )
-        for cand in candidates:
-            if cand is None:
-                continue
-            cand_report_path = cand / "report.json"
-            if cand_report_path.is_file():
+        if archive_trial_dir is not None:
+            arch_report_path = archive_trial_dir / "report.json"
+            if arch_report_path.is_file():
                 try:
-                    existing = json.loads(cand_report_path.read_text(encoding="utf-8"))
+                    existing_arch = json.loads(arch_report_path.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
-                    existing = None
-                if isinstance(existing, dict) and _is_reusable_report(existing):
-                    _log(f"[{group['name']} | {task_id}] reusing existing passed/scored report -> {cand}")
+                    existing_arch = None
+                if isinstance(existing_arch, dict) and _is_reusable_report(
+                    existing_arch, archive_trial_dir, require_archive_marker=True
+                ):
+                    _log(f"[{group['name']} | {task_id}] reusing existing archived report -> {archive_trial_dir}")
                     return extract_task_record(
                         group_name=group["name"],
                         baseline=group["baseline"],
                         task_id=task_id,
-                        run_dir=cand,
-                        report=existing,
+                        run_dir=archive_trial_dir,
+                        report=existing_arch,
                     )
+
+        stage_report_path = staging_trial_dir / "report.json"
+        if stage_report_path.is_file():
+            try:
+                existing_stage = json.loads(stage_report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                existing_stage = None
+            if isinstance(existing_stage, dict) and _is_reusable_report(existing_stage, staging_trial_dir):
+                final_dir = staging_trial_dir
+                if archive_trial_dir is not None:
+                    if cleanup_harness_export:
+                        cleanup_trial_ephemeral_artifacts(staging_trial_dir, repo_root)
+                    _publish_trial_to_archive(
+                        staging_trial_dir=staging_trial_dir,
+                        staging_log_path=staging_log_path,
+                        archive_trial_dir=archive_trial_dir,
+                        archive_log_path=archive_log_path,
+                        group_name=group["name"],
+                        task_id=task_id,
+                        resume=resume,
+                        cleanup_applied=cleanup_harness_export,
+                    )
+                    final_dir = archive_trial_dir
+                _log(f"[{group['name']} | {task_id}] reusing existing staged report -> {final_dir}")
+                return extract_task_record(
+                    group_name=group["name"],
+                    baseline=group["baseline"],
+                    task_id=task_id,
+                    run_dir=final_dir,
+                    report=existing_stage,
+                )
 
     if staging_trial_dir.exists():
         if resume:
@@ -730,26 +954,17 @@ def _run_one_trial(
         memory_model=memory_model,
         memory_api_key=memory_api_key,
     )
-    staging_log_path = run_dir / group["name"] / f"{task_id}.runner.log"
     staging_log_path.parent.mkdir(parents=True, exist_ok=True)
     _log(f"[{group['name']} | {task_id}] starting -> {staging_trial_dir}")
     started = time.monotonic()
-    timed_out = False
-    returncode = 0
     with staging_log_path.open("wb") as log_stream:
-        try:
-            proc = subprocess.run(
-                cmd,
-                cwd=repo_root,
-                env=env,
-                stdout=log_stream,
-                stderr=subprocess.STDOUT,
-                timeout=trial_timeout_sec,
-            )
-            returncode = proc.returncode
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            returncode = -1
+        returncode, timed_out, killed = _run_subprocess_with_graceful_timeout(
+            cmd,
+            cwd=repo_root,
+            env=env,
+            log_stream=log_stream,
+            timeout=trial_timeout_sec,
+        )
     wall_ms = int((time.monotonic() - started) * 1000)
 
     report_path = staging_trial_dir / "report.json"
@@ -760,24 +975,27 @@ def _run_one_trial(
             "passed": False,
             "scored": False,
             "normal_termination": False,
-            "error": f"missing report.json (returncode={returncode}, timed_out={timed_out})",
+            "error": f"missing report.json (returncode={returncode}, timed_out={timed_out}, killed={killed})",
             "timing": {"trial_wall_time_ms": wall_ms},
         }
 
-    if cleanup_harness_export:
+    did_cleanup = False
+    if cleanup_harness_export and not killed:
         cleanup_trial_ephemeral_artifacts(staging_trial_dir, repo_root)
+        did_cleanup = True
 
     final_dir = staging_trial_dir
     if archive_trial_dir is not None:
-        archive_trial_dir.parent.mkdir(parents=True, exist_ok=True)
-        if archive_trial_dir.exists():
-            _safe_rmtree(archive_trial_dir)
-        shutil.move(str(staging_trial_dir), str(archive_trial_dir))
-        if staging_log_path.is_file():
-            archive_log_path = archive_dir / group["name"] / f"{task_id}.runner.log"
-            if archive_log_path.exists():
-                archive_log_path.unlink()
-            shutil.move(str(staging_log_path), str(archive_log_path))
+        _publish_trial_to_archive(
+            staging_trial_dir=staging_trial_dir,
+            staging_log_path=staging_log_path,
+            archive_trial_dir=archive_trial_dir,
+            archive_log_path=archive_log_path,
+            group_name=group["name"],
+            task_id=task_id,
+            resume=resume,
+            cleanup_applied=did_cleanup,
+        )
         final_dir = archive_trial_dir
 
     record = extract_task_record(
@@ -817,10 +1035,17 @@ def merge_run_summaries(summary_paths: list[Path], output_dir: Path) -> dict[str
     all_completed = True
 
     first_cfg = loaded[0].get("config") if isinstance(loaded[0].get("config"), dict) else {}
+    ref_max_turns = first_cfg.get("max_turns")
+    ref_agent_timeout = first_cfg.get("agent_timeout_sec")
     memory_base_url = None
     memory_model = None
     for s in loaded:
         cfg = s.get("config") if isinstance(s.get("config"), dict) else {}
+        if cfg.get("max_turns") != ref_max_turns or cfg.get("agent_timeout_sec") != ref_agent_timeout:
+            raise ValueError(
+                "cannot merge summaries with mismatched max_turns or agent_timeout_sec: "
+                f"{(cfg.get('max_turns'), cfg.get('agent_timeout_sec'))} != {(ref_max_turns, ref_agent_timeout)}"
+            )
         if memory_base_url is None and cfg.get("memory_base_url"):
             memory_base_url = cfg.get("memory_base_url")
         if memory_model is None and cfg.get("memory_model"):
@@ -845,19 +1070,25 @@ def merge_run_summaries(summary_paths: list[Path], output_dir: Path) -> dict[str
                 "extra_args": gdata.get("extra_args", []),
             })
 
+    all_groups_cover_tasks = bool(ordered_tasks) and all(
+        set(ordered_tasks).issubset(set((gdata.get("tasks") or {}).keys()))
+        for gdata in merged_groups.values()
+    )
+    final_completed = bool(all_completed and all_groups_cover_tasks)
+
     out_resolved = output_dir.resolve()
     out_resolved.mkdir(parents=True, exist_ok=True)
     merged: dict[str, Any] = {
         "run_dir": str(out_resolved),
         "started_at": min(started_times) if started_times else _ts(),
-        "finished_at": max(finished_times) if (all_completed and finished_times) else None,
-        "status": "completed" if all_completed else "running",
+        "finished_at": max(finished_times) if (final_completed and finished_times) else None,
+        "status": "completed" if final_completed else "running",
         "merged_from": [str(p.resolve()) for p in summary_paths],
         "config": {
             "tasks": ordered_tasks,
             "concurrency": first_cfg.get("concurrency"),
-            "max_turns": first_cfg.get("max_turns"),
-            "agent_timeout_sec": first_cfg.get("agent_timeout_sec"),
+            "max_turns": ref_max_turns,
+            "agent_timeout_sec": ref_agent_timeout,
             "trial_timeout_sec": first_cfg.get("trial_timeout_sec"),
             "upstream_url": first_cfg.get("upstream_url"),
             "actor_model": first_cfg.get("actor_model"),
@@ -938,6 +1169,8 @@ def main(argv: list[str] | None = None) -> int:
         raise ValueError(f"--run-dir must be inside {REPO / 'runs'}: {run_dir}")
 
     archive_dir = args.archive_dir.resolve() if args.archive_dir is not None else None
+    if archive_dir is not None:
+        _validate_non_overlapping_roots(run_dir, archive_dir)
     cleanup_harness_export = (
         (archive_dir is not None)
         if args.cleanup_harness_export is None
@@ -981,13 +1214,26 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.resume and summary_path.is_file():
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
+        cfg = summary.setdefault("config", {})
+        if cfg.get("max_turns") != args.max_turns or cfg.get("agent_timeout_sec") != args.agent_timeout_sec:
+            raise ValueError(
+                "Refusing --resume with mismatched max_turns or agent_timeout_sec: "
+                f"{(cfg.get('max_turns'), cfg.get('agent_timeout_sec'))} != {(args.max_turns, args.agent_timeout_sec)}"
+            )
+        existing_groups = summary.get("groups") or {}
+        for g in groups:
+            prev = existing_groups.get(g["name"])
+            if isinstance(prev, dict):
+                if prev.get("baseline") != g["baseline"] or prev.get("extra_args") != g["extra_args"]:
+                    raise ValueError(
+                        f"Refusing --resume with mismatched group config for {g['name']!r}: "
+                        f"existing={(prev.get('baseline'), prev.get('extra_args'))}, "
+                        f"new={(g['baseline'], g['extra_args'])}"
+                    )
         summary["run_dir"] = str(output_root)
         summary["status"] = "running"
         summary["finished_at"] = None
-        cfg = summary.setdefault("config", {})
         cfg["concurrency"] = args.concurrency
-        cfg["max_turns"] = args.max_turns
-        cfg["agent_timeout_sec"] = args.agent_timeout_sec
         cfg["trial_timeout_sec"] = args.trial_timeout_sec
         cfg["upstream_url"] = args.upstream_url
         cfg["actor_model"] = args.actor_model
@@ -1000,6 +1246,14 @@ def main(argv: list[str] | None = None) -> int:
             cfg["memory_model"] = args.memory_model
         cfg["groups"] = _merge_group_configs(cfg.get("groups") or [], groups)
     else:
+        if archive_dir is not None and not args.resume:
+            for g in groups:
+                for tid in tasks:
+                    existing_dest = trial_output_dir(archive_dir, g["name"], tid)
+                    if existing_dest.exists():
+                        raise RuntimeError(
+                            f"Refusing to overwrite existing archive without --resume: {existing_dest}"
+                        )
         summary = {
             "run_dir": str(output_root),
             "staging_dir": str(run_dir) if archive_dir is not None else None,
@@ -1070,7 +1324,23 @@ def main(argv: list[str] | None = None) -> int:
             }
             for future in concurrent.futures.as_completed(future_map):
                 task_id = future_map[future]
-                record = future.result()
+                try:
+                    record = future.result()
+                except Exception as exc:
+                    _log(f"[{gname} | {task_id}] worker exception: {type(exc).__name__}: {exc}")
+                    record = extract_task_record(
+                        group_name=gname,
+                        baseline=group["baseline"],
+                        task_id=task_id,
+                        run_dir=trial_output_dir(archive_dir or run_dir, gname, task_id),
+                        report={
+                            "passed": False,
+                            "scored": False,
+                            "normal_termination": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        },
+                        returncode=-1,
+                    )
                 with lock:
                     group_entry["tasks"][task_id] = record
                     ordered = [

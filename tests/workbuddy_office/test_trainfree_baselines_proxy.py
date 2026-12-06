@@ -458,15 +458,22 @@ def test_acm_proxy_virtual_loop_and_mixed_call(monkeypatch, tmp_path):
     audit_rows = _read_jsonl(tmp_path / "strict-audit.jsonl")
     completed, retries = completed_calls(audit_rows)
     assert len(completed) == 6 and retries == 0
-    # Mixed call audit row recorded only CBC tool "Read".
+    # Mixed call audit row recorded only CBC tool "Read" in returned_tool_names and raw call in raw_returned_tool_names.
     assert completed[4]["returned_tool_names"] == ["Read"]
+    assert completed[4]["raw_returned_tool_names"] == ["query_memory", "Read"]
+    assert completed[2]["internal_virtual_round"] is True
+    assert completed[3]["internal_virtual_round"] is True
+    # 6 upstream calls across 4 CBC-visible turns must still terminate normally when max_turns=4.
     normal, details = _compute_normal_termination(
         trajectory_path=tmp_path / "trial-trajectory.jsonl",
         audit_path=tmp_path / "strict-audit.jsonl",
         has_error=False,
-        max_turns=10,
+        max_turns=4,
     )
-    assert normal is True and details["trajectory_audit_reconciled"] is True
+    assert normal is True
+    assert details["actor_calls"] == 6
+    assert details["hit_max_turns"] is False
+    assert details["trajectory_audit_reconciled"] is True
 
 
 def test_acm_proxy_virtual_round_limit_fails_closed(monkeypatch, tmp_path):

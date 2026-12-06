@@ -308,6 +308,14 @@ def _compute_normal_termination(
 
     if actor_steps:
         actor_calls = max(len(actor_steps), len(ok_rows)) if audit_exists else len(actor_steps)
+        cbc_turns = (
+            max(
+                sum(1 for row in actor_steps if not row.get("internal_virtual_round")),
+                sum(1 for row in ok_rows if not row.get("internal_virtual_round")),
+            )
+            if audit_exists
+            else sum(1 for row in actor_steps if not row.get("internal_virtual_round"))
+        )
         last = actor_steps[-1]
         raw_reason = last.get("finish_reason")
         last_finish_reason = raw_reason if raw_reason is None else str(raw_reason)
@@ -326,12 +334,20 @@ def _compute_normal_termination(
                     audit_finish = audit_raw_reason if audit_raw_reason is None else str(audit_raw_reason)
 
                     step_msg = step_row.get("assistant_message")
-                    step_pending_tools = bool(step_msg.get("tool_calls")) if isinstance(step_msg, dict) else False
-                    audit_pending_tools = bool(audit_row.get("returned_tool_names"))
+                    step_calls = step_msg.get("tool_calls") if isinstance(step_msg, dict) else None
+                    step_pending_tools = bool(step_calls)
+                    audit_tool_names = audit_row.get("returned_tool_names")
+                    audit_pending_tools = bool(audit_tool_names)
 
                     step_req_id = step_row.get("audit_request_id")
                     audit_req_id = audit_row.get("audit_request_id")
-                    if step_req_id is not None and audit_req_id is not None and step_req_id != audit_req_id:
+                    if (step_req_id is None) != (audit_req_id is None):
+                        reconciliation_ok = False
+                        break
+                    if step_req_id is not None and step_req_id != audit_req_id:
+                        reconciliation_ok = False
+                        break
+                    if bool(step_row.get("internal_virtual_round")) != bool(audit_row.get("internal_virtual_round")):
                         reconciliation_ok = False
                         break
                     if step_finish != audit_finish:
@@ -340,8 +356,18 @@ def _compute_normal_termination(
                     if step_pending_tools != audit_pending_tools:
                         reconciliation_ok = False
                         break
+                    if isinstance(step_calls, list) and isinstance(audit_tool_names, list):
+                        step_names = [
+                            c.get("function", {}).get("name")
+                            for c in step_calls
+                            if isinstance(c, dict) and isinstance(c.get("function"), dict)
+                        ]
+                        if step_names != audit_tool_names:
+                            reconciliation_ok = False
+                            break
     elif ok_rows:
         actor_calls = len(ok_rows)
+        cbc_turns = sum(1 for row in ok_rows if not row.get("internal_virtual_round"))
         last = ok_rows[-1]
         raw_reason = last.get("finish_reason")
         last_finish_reason = raw_reason if raw_reason is None else str(raw_reason)
@@ -352,10 +378,11 @@ def _compute_normal_termination(
             reconciliation_ok = False
     else:
         actor_calls = 0
+        cbc_turns = 0
 
     hit_max_turns = bool(
         max_turns is not None
-        and (actor_calls > max_turns or (actor_calls == max_turns and has_pending_tool_calls))
+        and (cbc_turns > max_turns or (cbc_turns == max_turns and has_pending_tool_calls))
     )
     normal_termination = bool(
         not has_error
@@ -665,6 +692,13 @@ def main() -> int:
                 comp_tok = sum(r.get("completion_tokens", 0) for r in ok_rows if isinstance(r.get("completion_tokens"), int))
                 hit_tok = sum(r.get("prompt_cache_hit_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_cache_hit_tokens"), int))
                 miss_tok = sum(r.get("prompt_cache_miss_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_cache_miss_tokens"), int))
+                cache_split_calls = sum(
+                    1
+                    for r in ok_rows
+                    if isinstance(r.get("prompt_tokens"), int)
+                    and isinstance(r.get("prompt_cache_hit_tokens"), int)
+                    and isinstance(r.get("prompt_cache_miss_tokens"), int)
+                )
                 actor_lat = sum(r.get("actor_latency_ms", 0) for r in ok_rows if isinstance(r.get("actor_latency_ms"), int))
                 result["actor_usage"] = {
                     "ok_calls": len(ok_rows),
@@ -672,9 +706,11 @@ def main() -> int:
                     "completion_tokens": comp_tok,
                     "cache_hit_tokens": hit_tok,
                     "cache_miss_tokens": miss_tok,
-                    "cache_hit_rate": round(hit_tok / prompt_tok, 4) if prompt_tok > 0 else None,
+                    "cache_hit_rate": round(hit_tok / prompt_tok, 4) if prompt_tok > 0 and cache_split_calls == len(ok_rows) else (round(hit_tok / (hit_tok + miss_tok), 4) if (hit_tok + miss_tok) > 0 else None),
                     "max_prompt_tokens": max(prompt_list) if prompt_list else 0,
                     "mean_prompt_tokens_per_call": round(prompt_tok / len(prompt_list), 1) if prompt_list else 0.0,
+                    "usage_complete": bool(ok_rows) and cache_split_calls == len(ok_rows),
+                    "cache_split_calls": cache_split_calls,
                 }
                 result.setdefault("timing", {})["actor_latency_ms_total"] = actor_lat
         wall_ms = int((time.monotonic() - trial_started) * 1000)

@@ -785,9 +785,14 @@ def _record_actor_step(
     tools_schema_hash: str,
     finish_audit: dict[str, bool],
     memory_audit: dict[str, Any] | None,
+    internal_virtual_round: bool = False,
+    raw_returned_tool_names: list[str] | None = None,
 ) -> None:
     finish_reason = result["choices"][0].get("finish_reason")
     assistant_msg = result["choices"][0]["message"]
+    delivered_tool_names = [
+        c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
+    ]
     audit_record = {
         "status": "ok",
         "audit_request_id": audit_request_id,
@@ -795,6 +800,7 @@ def _record_actor_step(
         "strict_tools": len(upstream["tools"]),
         "actor_latency_ms": actor_latency_ms,
         "finish_reason": finish_reason,
+        "internal_virtual_round": internal_virtual_round,
         "all_tools_strict": all(t["function"].get("strict") is True for t in upstream["tools"]),
         "thinking": upstream["thinking"]["type"],
         "max_tokens": upstream["max_tokens"],
@@ -808,9 +814,8 @@ def _record_actor_step(
             m.get("role") == "assistant" and bool(m.get("reasoning_content"))
             for m in upstream["messages"]
         ),
-        "returned_tool_names": [
-            c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
-        ],
+        "returned_tool_names": delivered_tool_names,
+        **({"raw_returned_tool_names": raw_returned_tool_names} if raw_returned_tool_names is not None else {}),
         "response_reasoning_content": bool(assistant_msg.get("reasoning_content")),
         **finish_audit,
     }
@@ -847,6 +852,8 @@ def _record_actor_step(
         **finish_audit,
         "tools_schema_hash": tools_schema_hash,
         "finish_reason": finish_reason,
+        "internal_virtual_round": internal_virtual_round,
+        **({"raw_returned_tool_names": raw_returned_tool_names} if raw_returned_tool_names is not None else {}),
         "original_messages": original.get("messages", []),
         "projected_messages": upstream.get("messages", []),
         "assistant_message": {
@@ -947,6 +954,7 @@ async def chat(request: Request):
             return error_response
         assert result is not None
         assistant_msg = result["choices"][0]["message"]
+        raw_returned_tool_names: list[str] | None = None
         if (
             core is not None
             and hasattr(core, "extract_virtual_tool_calls")
@@ -954,6 +962,9 @@ async def chat(request: Request):
         ):
             virtual_calls, cbc_calls = core.extract_virtual_tool_calls(assistant_msg)
             if virtual_calls and not cbc_calls:
+                raw_returned_tool_names = [
+                    c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
+                ]
                 _record_actor_step(
                     result=result,
                     upstream=upstream,
@@ -964,6 +975,8 @@ async def chat(request: Request):
                     tools_schema_hash=tools_schema_hash,
                     finish_audit=finish_audit,
                     memory_audit=memory_audit,
+                    internal_virtual_round=True,
+                    raw_returned_tool_names=raw_returned_tool_names,
                 )
                 max_virtual_rounds = getattr(core, "max_virtual_rounds", 4)
                 if virtual_round >= max_virtual_rounds:
@@ -1015,6 +1028,9 @@ async def chat(request: Request):
                 continue
             if virtual_calls and cbc_calls:
                 try:
+                    raw_returned_tool_names = [
+                        c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
+                    ]
                     seq = memory_audit["sequence"] if isinstance(memory_audit, dict) else 0
                     core.execute_virtual_tool_calls(
                         virtual_calls,
@@ -1036,6 +1052,8 @@ async def chat(request: Request):
             tools_schema_hash=tools_schema_hash,
             finish_audit=finish_audit,
             memory_audit=memory_audit,
+            internal_virtual_round=False,
+            raw_returned_tool_names=raw_returned_tool_names,
         )
         break
     if not original.get("stream"):
