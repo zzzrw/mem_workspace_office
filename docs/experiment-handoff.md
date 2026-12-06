@@ -53,7 +53,11 @@
 - **通用 Actor 收尾提示。** 合同与股基两题各取一个未完成、一个已核验的时刻。三种输入分别使用完整历史、专家摘要、SFT 摘要。每种输入各开关提示一次，共 24 次单步回放。12 对比较中，开关提示均未改变 Actor 选择交付还是继续调用工具。合同完成时，三种输入下 Actor 都继续查。股基完成时，完整历史和 SFT 摘要都直接收尾，专家摘要下仍继续查。 [回放配置与取样](../runs/comem-followup-20261206-cVNe2E/replay-manifest.json) · [回放结果](../runs/comem-followup-20261206-cVNe2E/replay_summary.json)
 - **专家整题。** 用写训练摘要的 `deepseek-chat` 在线负责压缩，沿用 6 轮触发设置和 2,048 token 摘要上限。合同题 36 次调用、得分 1.0000，股基题 16 次调用、得分 0.9369，两题均正常结束。与此前 Stage 3.5 的 14/60 次（合同 G0/G4）和 17/14 次（股基 G0/G4）可作单轮对照，解读时需考虑做题轨迹的波动。 [专家整题结果](../runs/comem-followup-20261206-cVNe2E/expert-full/summary.json)
 
-**待验证问题。** 训练规模、摘要传递完成证据的质量、Actor 的收尾判断都可能影响效果。先在固定的开发集前缀上对照现有摘要与人工核对的摘要，分别检查「已完成时能否收尾」和「有遗漏时能否继续处理」。人工摘要保留产物、已通过的检查及仍未解决的要求。若它能改善收尾，再考虑补这类训练样本。若完整证据下仍反复检查，先定位 Actor 的收尾判断。 [合同题核验轨迹](../runs/stage35-dev-regression-20261206-003947/G4/workbuddy-office-strict-single-gpu5-contract-extract-L3-014/trial-trajectory.jsonl#L34)
+- **人工核对摘要对照（2026-12-06）。** 在上述同一组 4 个开发集快照（`covered_turns` 分别为 12、18、6、6）上，严格基于 `1..covered_turns` 实际工具结果手写 `office-task-state-v2` 摘要（去除虚假 `Open discrepancies` 和计数错误，不虚构后续事实），用冻结 `deepseek-v4.1-flash` 回放默认采样 ×2 + `temperature=0` ×1（共 12 次），并在 `contract_finished` 补 2 次完整历史诊断回放（共 14 次，11 项单测通过）。 [对照脚本](../scripts/workbuddy_office/run_closure_control.py) · [人工摘要](../runs/office-closure-control-20261206/hand_summaries.json) · [回放结果](../runs/office-closure-control-20261206/closure_control_results.json)
+  - 未完成节点（`contract_unfinished`、`stock_unresolved`）：人工摘要 6/6（100%）正确继续处理。
+  - `stock_finished`：去除专家摘要中的 3 条虚假未决项后，收尾率由专家版的 0/2 恢复至 2/3（`default_1` 与 `temp=0` 均直接 `stop`；仅 `default_2` 因怀疑舍入规则再次查配置）。
+  - `contract_finished`：人工摘要仅 1/3 收尾（`default_2` 收尾，`temp=0` 继续核查），与完整历史（含补测共 1/4 收尾，且 `temp=0` 仍继续查列宽）处于同一水平。检查 `reasoning_content` 发现两类非摘要缺陷根因：① 冻结 Actor 即使看到完整历史仍会自发做格式/细节延伸复查；② 在压缩态下 Actor 明确表达对摘要结论的不信任（如原文 `"Summary said identical. Let me quickly verify"`），且初始提示中的自动记忆复核要求进一步放大了该倾向。
+  - **阶段结论**：清理摘要虚假未决项是必要卫生条件（能修复 `stock_finished` 这类回退），但 `contract_finished` 型反复核查的主瓶颈在 **Actor 自身收尾判断与对压缩摘要的复核倾向**，单靠扩训摘要器无法根除。 [合同题核验轨迹](../runs/stage35-dev-regression-20261206-003947/G4/workbuddy-office-strict-single-gpu5-contract-extract-L3-014/trial-trajectory.jsonl#L34)
 
 ## 早期摘要复测（2026-12-04）
 
