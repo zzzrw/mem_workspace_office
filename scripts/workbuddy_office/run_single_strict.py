@@ -381,8 +381,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-id", default=TASK)
     parser.add_argument("--condition", choices=("A", "B", "C"))
-    parser.add_argument("--baseline", choices=("comem",))
+    parser.add_argument("--baseline", choices=("comem", "obs_masking", "acon", "acm"))
     parser.add_argument("--comem-k", type=int, default=4)
+    parser.add_argument("--obs-mask-window", type=int, default=10)
+    parser.add_argument("--acon-obs-threshold", type=int, default=4000)
+    parser.add_argument("--acon-hist-threshold", type=int, default=16000)
+    parser.add_argument("--acon-keep-recent", type=int, default=2)
+    parser.add_argument("--acm-soft-hint-turns", type=int, default=6)
+    parser.add_argument("--acm-max-virtual-rounds", type=int, default=4)
     parser.add_argument("--max-turns", type=int)
     parser.add_argument("--agent-timeout-sec", type=float, default=600.0)
     parser.add_argument("--output", type=Path)
@@ -397,10 +403,24 @@ def main() -> int:
     if args.baseline == "comem":
         if args.comem_k < 1:
             parser.error("--comem-k must be positive")
+    elif args.baseline == "obs_masking":
+        if args.obs_mask_window < 1:
+            parser.error("--obs-mask-window must be positive")
+    elif args.baseline == "acon":
+        if args.acon_obs_threshold < 1 or args.acon_hist_threshold < 1:
+            parser.error("--acon-obs-threshold and --acon-hist-threshold must be positive")
+        if args.acon_keep_recent < 0:
+            parser.error("--acon-keep-recent must be non-negative")
+    elif args.baseline == "acm":
+        if args.acm_soft_hint_turns < 0:
+            parser.error("--acm-soft-hint-turns must be non-negative")
+        if args.acm_max_virtual_rounds < 1:
+            parser.error("--acm-max-virtual-rounds must be positive")
+    if args.baseline in {"comem", "acon", "acm"}:
         missing = [name for name in ("WB_OFFICE_MEMORY_BASE_URL", "WB_OFFICE_MEMORY_MODEL",
                                      "WB_OFFICE_MEMORY_API_KEY") if not os.environ.get(name)]
         if missing:
-            raise RuntimeError("CoMem configuration is incomplete: " + ", ".join(missing))
+            raise RuntimeError(f"{args.baseline} configuration is incomplete: " + ", ".join(missing))
     task_id = args.task_id
     # Convert TERM to an exception so the child and bridge get their scoped
     # shutdown in the finally path rather than being orphaned.
@@ -472,6 +492,24 @@ def main() -> int:
         bridge_env.update({"WB_OFFICE_MEMORY_MODE": "comem",
                            "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
                            "WB_OFFICE_COMEM_K": str(args.comem_k)})
+        result_condition = None
+    elif args.baseline == "obs_masking":
+        bridge_env.update({"WB_OFFICE_MEMORY_MODE": "obs_masking",
+                           "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
+                           "WB_OFFICE_OBS_MASK_WINDOW": str(args.obs_mask_window)})
+        result_condition = None
+    elif args.baseline == "acon":
+        bridge_env.update({"WB_OFFICE_MEMORY_MODE": "acon",
+                           "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
+                           "WB_OFFICE_ACON_OBS_THRESHOLD": str(args.acon_obs_threshold),
+                           "WB_OFFICE_ACON_HIST_THRESHOLD": str(args.acon_hist_threshold),
+                           "WB_OFFICE_ACON_KEEP_RECENT": str(args.acon_keep_recent)})
+        result_condition = None
+    elif args.baseline == "acm":
+        bridge_env.update({"WB_OFFICE_MEMORY_MODE": "acm",
+                           "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
+                           "WB_OFFICE_ACM_SOFT_HINT_TURNS": str(args.acm_soft_hint_turns),
+                           "WB_OFFICE_ACM_MAX_VIRTUAL_ROUNDS": str(args.acm_max_virtual_rounds)})
         result_condition = None
     else:
         bridge_env["WB_OFFICE_MEMORY_MODE"] = "passthrough"
@@ -594,8 +632,8 @@ def main() -> int:
                             for key in ("completed_steps", "compression_count")
                         ):
                             result["memory_close_error"] = "invalid memory metrics"
-                        elif args.baseline == "comem" and metrics.get("execution_mode") != "synchronous":
-                            result["memory_close_error"] = "invalid CoMem execution mode"
+                        elif args.baseline in {"comem", "obs_masking", "acon", "acm"} and metrics.get("execution_mode") != "synchronous":
+                            result["memory_close_error"] = f"invalid {args.baseline} execution mode"
                         else:
                             result["memory_metrics"] = metrics
                 except (httpx.HTTPError, ValueError, TypeError) as exc:
