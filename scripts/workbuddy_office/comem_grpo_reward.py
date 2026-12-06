@@ -193,6 +193,7 @@ def build_office_reward(
     max_requests: int = 16,
     reward_scheme: str = "binary",
     actor_retries: int = 0,
+    actor_temperature: float | None = None,
     on_audit: Callable[[dict[str, Any]], None] | None = None,
 ) -> Callable[..., list[float]]:
     """Score match against the archived next action, without running its tools."""
@@ -200,6 +201,10 @@ def build_office_reward(
         raise ValueError("Office reward request budget must be positive")
     if reward_scheme not in ("binary", "official", "adapted"):
         raise ValueError(f"Unknown Office reward scheme: {reward_scheme}")
+    if actor_temperature is not None:
+        if isinstance(actor_temperature, bool) or not isinstance(actor_temperature, (int, float)) or actor_temperature < 0:
+            raise ValueError("Office Actor temperature must be a non-negative number")
+        actor_temperature = float(actor_temperature)
     scorer = _load_official_scorer() if reward_scheme != "binary" else None
     by_example_id = {row["example_id"]: row for row in examples}
     if not by_example_id or len(by_example_id) != len(examples):
@@ -240,6 +245,8 @@ def build_office_reward(
             )}
             audit.update(candidate_sha256=sha256_text(summary), actor_model=FROZEN_ACTOR_MODEL,
                          reward_scheme=reward_scheme)
+            if actor_temperature is not None:
+                audit["actor_temperature"] = actor_temperature
             if not stopped or not summary or _SUMMARY_FRAME.search(summary):
                 reason = "length" if not stopped else "empty" if not summary else "summary_frame"
                 log_audit({**audit, "status": "rejected_summary", "reason": reason, "reward": 0.0})
@@ -258,6 +265,8 @@ def build_office_reward(
             projected = projector.project_request({"messages": row["history"]})
             payload = prepare_request({**projected, "model": ROUTE, "tools": row["tools"]}, ROUTE)
             payload["model"] = FROZEN_ACTOR_MODEL
+            if actor_temperature is not None:
+                payload["temperature"] = actor_temperature
             if payload["tools"] != row["tools"]:
                 raise ValueError("Archived Office tool schema changed during strict replay")
 
