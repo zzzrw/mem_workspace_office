@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import secrets
 import threading
@@ -703,6 +704,19 @@ def _build_upstream_payload(
     return upstream, finish_audit
 
 
+def _upstream_timeout_seconds() -> float:
+    raw = (os.environ.get("WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS") or "").strip()
+    if not raw:
+        return 120.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 120.0
+    if not math.isfinite(val) or val <= 0:
+        return 120.0
+    return val
+
+
 async def _call_upstream_actor(
     upstream: dict[str, Any],
     *,
@@ -712,10 +726,11 @@ async def _call_upstream_actor(
 ) -> tuple[dict[str, Any] | None, int, int, JSONResponse | None]:
     actor_started = time.monotonic()
     allowed_tools = frozenset(tool["function"]["name"] for tool in upstream["tools"])
+    upstream_timeout = _upstream_timeout_seconds()
     for attempt in range(3):
         phase, response, payload = "transport", None, None
         try:
-            async with httpx.AsyncClient(timeout=120, verify=True, trust_env=False) as client:
+            async with httpx.AsyncClient(timeout=upstream_timeout, verify=True, trust_env=False) as client:
                 response = await client.post(
                     url,
                     json=upstream,

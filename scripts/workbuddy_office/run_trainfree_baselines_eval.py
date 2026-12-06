@@ -284,6 +284,7 @@ def build_trial_env(
     env["WB_OFFICE_DEEPSEEK_MODEL"] = actor_model
     env["WB_OFFICE_API_KEY_ENV"] = api_key_env
     env["WB_OFFICE_ACTOR_FINISH_GUIDANCE"] = "0"
+    env.setdefault("WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS", "300")
     if group["baseline"] in {"acon", "acm"}:
         if not memory_base_url or not memory_model or not memory_api_key:
             raise RuntimeError(

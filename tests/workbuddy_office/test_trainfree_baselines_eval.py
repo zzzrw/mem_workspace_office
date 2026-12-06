@@ -83,6 +83,8 @@ def test_build_trial_command_and_env(tmp_path):
     )
     assert env["WB_OFFICE_MEMORY_DISABLE_THINKING"] == "1"
     assert env["WB_OFFICE_DEEPSEEK_MODEL"] == "deepseek-v4.1-flash"
+    assert env["WB_OFFICE_ACTOR_FINISH_GUIDANCE"] == "0"
+    assert env["WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS"] == "300"
 
 
 def test_extract_task_record_and_aggregate_cost_units(tmp_path):
