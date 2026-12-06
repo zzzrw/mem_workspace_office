@@ -55,9 +55,9 @@ def _read_sft_artifact(root: Path, name: str, provenance: dict[str, Any]) -> str
     return text
 
 
-def _load_source(source: dict[str, Any]) -> dict[str, Any]:
+def _load_source(source: dict[str, Any], *, require_admitted: bool = True) -> dict[str, Any]:
     trial_dir = Path(source["trial_dir"])
-    bundle = load_trial_bundle(trial_dir)
+    bundle = load_trial_bundle(trial_dir, require_admitted=require_admitted)
     for key in ("task_id", "admitted", "trajectory_sha256", "tools_schema_sha256", "report_sha256"):
         if bundle[key] != source[key]:
             raise ValueError(f"Stage 1 provenance mismatch for {source['task_id']}: {key}")
@@ -136,7 +136,7 @@ def load_office_examples(
         if min_source_reward is None and source["admitted"] is not True:
             continue
         if digest not in loaded_sources:
-            loaded_sources[digest] = _load_source(source)
+            loaded_sources[digest] = _load_source(source, require_admitted=(min_source_reward is None))
         bundle = loaded_sources[digest]
         if bundle["actor_config"] != expected_actor:
             continue
