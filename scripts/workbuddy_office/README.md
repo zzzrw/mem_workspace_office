@@ -45,6 +45,33 @@ WB_OFFICE_COMEM_MAX_TOKENS=8192 \
 
 设置 `WB_OFFICE_ACTOR_FINISH_GUIDANCE=1` 可启用 Office Actor 收尾提示。连续三次相同工具调用得到相同结果时，Actor 会收到一次复核提醒。工具结果或任务要求变化后可以再次触发。轨迹记录是否触发，官方评分仍依据实际产物。
 
+### Train-free baseline（obs_masking / acon / acm）
+
+三种 train-free baseline 已集成到 `run_single_strict` 与配对评测器 `run_trainfree_baselines_eval`，在 `dev-regression` 上冻结的参数见 [trainfree_baselines_office_v1.json](../../configs/trainfree_baselines_office_v1.json) 与 [Train-free 交接文档](../../docs/trainfree-baselines-handoff.md)。
+
+- **`obs_masking`**（无需本地 GPU / vLLM，冻结 `M=6`）：
+
+```sh
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_single_strict \
+  --task-id stock-fund-return-compare-L3-010 \
+  --baseline obs_masking --obs-mask-window 6 --max-turns 60 --agent-timeout-sec 600
+```
+
+- **`acon` / `acm`**（需先启动本地 `Qwen3.5-4B` vLLM 服务，冻结 `acon_o16k_h48k_r4` 与 `acm_h8_r2`）：
+
+```sh
+WB_OFFICE_MEMORY_BASE_URL=http://127.0.0.1:8145 \
+WB_OFFICE_MEMORY_MODEL=qwen35-4b \
+WB_OFFICE_MEMORY_API_KEY=local \
+WB_OFFICE_MEMORY_DISABLE_THINKING=1 \
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_trainfree_baselines_eval \
+  --run-dir "runs/trainfree-eval-$(date +%Y%m%d-%H%M%S)" \
+  --groups full obs_masking_m6 acon_o16k_h48k_r4 acm_h8_r2 \
+  --concurrency 2 --max-turns 60 --agent-timeout-sec 600
+```
+
 ## GRPO 短训
 
 验证使用独立环境 `/data3/zrw/venv-grpo/bin/python`，安装了 TRL 1.19.0、Transformers 5.26.0 和 PEFT 0.22.0。训练入口直接加载本地 G4 权重，摘要生成和 LoRA 更新在同一张 GPU 上执行。冻结的 `deepseek-v4.1-flash` Actor 通过现有 MAAS 路由给候选摘要评分。 [已验证的环境和参数](../../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json)

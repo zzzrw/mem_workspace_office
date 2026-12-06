@@ -1,0 +1,113 @@
+# WorkBuddy Office Train-Free Baselines 交接文档
+
+更新于 2026-12-07。分支 `feat/train-free-baselines`，开发工作树 `/home/zrw/mem_workspace_office/.worktrees/train-free-baselines`（主工作区保持未改动）。已完成三种 train-free baseline（`obs_masking`、`acon`、`acm`）的工程接入、代理集成、`dev-regression`（4 题）配对对照及两轮参数调优，并冻结推荐配置 `v1`。`val-closed-loop`（4 题）与 `test-sealed`（28 题）均未触碰；临时 vLLM 容器已清理，GPU 已释放。
+
+- 冻结配置：[configs/trainfree_baselines_office_v1.json](../configs/trainfree_baselines_office_v1.json)
+- `dev-regression` 原始汇总：[summary.json](../runs/dev-regression-trainfree-20261206-230506/summary.json) · [comparison.md](../runs/dev-regression-trainfree-20261206-230506/comparison.md)
+- 单题冒烟归档：[smoke summary.json](../runs/trainfree-baselines-smoke-20261206-220332/summary.json)
+- 运行手册：[scripts/workbuddy_office/README.md](../scripts/workbuddy_office/README.md#train-free-baselineobs_masking--acon--acm)
+
+---
+
+## 1. 已接入模块与核心机制
+
+| 模块 / 入口 | 职责与关键实现 | 单元测试 |
+| --- | --- | --- |
+| [obs_masking_core.py](../src/mem_demo/benchmarks/workbuddy_office/baselines/obs_masking_core.py) | **Observation Masking**（*The Complexity Trap*, arXiv:2508.21433）：`OfficeObsMaskingCore` 按滑动窗口 $M$ 原样保留最近 $M$ 轮及全部 `assistant` 推理/动作，将更早的 `tool` 返回替换为行数占位符；零额外 LLM 开销。 | [test_obs_masking_core.py](../tests/workbuddy_office/test_obs_masking_core.py) |
+| [acon_core.py](../src/mem_demo/benchmarks/workbuddy_office/baselines/acon_core.py) | **ACON**（arXiv:2510.00615）：`ACONCompressor` + `OfficeACONCore` 实现自然语言 guideline 双路压缩（大观察值 $T_{\text{obs}}$ 缓存替换 + 增量历史 $T_{\text{hist}}$ 摘要），严格校验 `finish_reason == "stop"` 并 fail-safe 回退原文。 | [test_acon_core.py](../tests/workbuddy_office/test_acon_core.py) |
+| [acm_core.py](../src/mem_demo/benchmarks/workbuddy_office/baselines/acm_core.py) | **ACM**（arXiv:2607.23809）：`ACMContextLLM` + `OfficeACMCore` 在代理层注入 strict 虚拟工具 `manage_context` 与 `query_memory`，支持 `keep_recent_turns` 与无损归档落盘（`acm_archives/summary_*.json`），不修改冻结 CBC Docker 镜像。 | [test_acm_core.py](../tests/workbuddy_office/test_acm_core.py) |
+| [strict_proxy.py](../src/mem_demo/benchmarks/workbuddy_office/strict_proxy.py) | 接入 `obs_masking` / `acon` / `acm` 三种 `WB_OFFICE_MEMORY_MODE`；实现 `projection_changed` 注入检测及 ACM 虚拟工具拦截循环（纯虚拟调用内循环、混合调用剥离、工具 schema 哈希锁定、`strict-audit.jsonl` 与 `trial-trajectory.jsonl` 1:1 对账）。 | [test_trainfree_baselines_proxy.py](../tests/workbuddy_office/test_trainfree_baselines_proxy.py) |
+| [run_single_strict.py](../scripts/workbuddy_office/run_single_strict.py) | 扩展 `--baseline {comem,obs_masking,acon,acm}` 及超参 CLI（`--obs-mask-window`、`--acon-*`、`--acm-*`）。 | [test_single_strict_config.py](../tests/workbuddy_office/test_single_strict_config.py) |
+| [run_trainfree_baselines_eval.py](../scripts/workbuddy_office/run_trainfree_baselines_eval.py) | 多组配对评测编排器：并发调度多组任务，计算加权缓存命中率、有效输入成本 `cache_miss + 0.1 * cache_hit`、压缩与延迟指标，支持 `--resume` 与 `--dry-run`。 | [test_trainfree_baselines_eval.py](../tests/workbuddy_office/test_trainfree_baselines_eval.py) |
+
+---
+
+## 2. 工程与实验关键发现
+
+1. **ACON 历史触发口径修复与阈值调优**：
+   - 初版 `_active_history_chars()` 误将 `history_summary` 与 `keep_recent_turns` 计入历史长度，导致达到阈值后每步重复压缩（单题 20 次压缩、411s 延迟超时）；改为 `_compressible_history_chars(target_cover)` 仅统计未覆盖可压缩区间 `covered_turns .. target_cover` 后消除循环。
+   - 在 `dev-regression` 上进一步发现 `contract-extract-L3-014` 与 `fund-product-table-normalize-L3-017` 的正常文件读取集中在 **4.8k–8.2k 字符**，`obs=4000 / hist=16000` 及 `obs=10000 / hist=24000` 在零样本 `Qwen3.5-4B` 下均因高频压缩引发核查循环（2/4 正常收尾）。将阈值放宽至 **`obs=16000, hist=48000, keep_recent=4`** 后恢复 **4/4 正常收尾、0 拒收**，有效成本降 13.2%。
+   - **边界说明**：当前冻结组 `acon_o16k_h48k_r4` 使用零样本静态 guideline（`ACON-init`）+ 裸 `Qwen3.5-4B`；如需激进压缩阈值，可在 `train-feasibility` 上跑原论文的无梯度 guideline 优化并通过 `WB_OFFICE_ACON_OBS_GUIDELINE_PATH` / `WB_OFFICE_ACON_HIST_GUIDELINE_PATH` 传入。
+2. **ACM（prompt-guided train-free）连续性与检查点提示**：
+   - 未经 post-training 的 `deepseek-v4.1-flash` 在被动提示下 0 次调用 `manage_context`；改为显式 `[Context Management Checkpoint]` 后虽稳定归档，但若清空全部已确认历史（`keep_recent_turns=0`）会导致单题步数从 12 步膨胀至 31 步。
+   - 新增 `--acm-keep-recent 2` 并在 `soft_hint_turns=8`（基于 `archivable = transitions - keep_recent - covered_turns`）触发后，`acm_h8_r2` 实现 **4/4 正常收尾**、全场最低调用数（48 次）与最短耗时（507.7s）；但受 `8+2` 门槛影响，4 题开发集中仅 `contract-extract-L3-014`（23 步）触发 1 次归档且全程未触发 `query_memory`。
+3. **主分支重复提醒与交付检查的适用性排查**：
+   - 离线用 `strict_proxy._reached_three_identical_tool_turns` 回放 `acon_o4k_h16k_r2` 的两道死循环轨迹（58 步与 60 步），触发次数均为 **0**（Actor 每次微调 Python/Bash 查询脚本，非连续 3 轮字节级完全重复）。
+   - 主分支未提交的 `delivery_report_check.py` 仅针对 `delivery-package-readonly-diff` 校验特定 YAML 报告，不适用于通用题集。
+   - 正式对照沿用 `WB_OFFICE_ACTOR_FINISH_GUIDANCE=0`，保持各组变量干净。
+
+---
+
+## 3. `dev-regression`（4 题）8 组配对评测与冻结选型
+
+固定设置：`deepseek-v4.1-flash`（MAAS）、`--max-turns 60`、`--agent-timeout-sec 600`、`concurrency=2`、`WB_OFFICE_ACTOR_FINISH_GUIDANCE=0`；本地压缩器 `/data3/zrw/models/Qwen3.5-4B`（`enable_thinking=False`）。
+
+| 组别 | Baseline | Normal 收尾 | Mean Reward | Actor Calls | Prompt Tokens | Cache Hit | Eff. Cost Units | 压缩题数 / 次数 | Mem 耗时 | 总墙钟 | 结论 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| **`full`**（`G0`） | `full` | 4/4 | 0.93563 | 68 | 2,226,858 | **93.7%** | 349,674.0 | 0 / 0 | 0.0s | 578.0s | 对照基准 |
+| **`obs_masking_m6`** | `obs_masking` | **4/4** | **0.95685** | 60 | 1,787,836 | 62.4% | 783,176.8 | **4 / 28** | 0.0s | 603.9s | **冻结胜出** |
+| `obs_masking_m10` | `obs_masking` | 4/4 | 0.93752 | 66 | 2,313,593 | 71.8% | 818,412.2 | 2 / 22 | 0.0s | 608.6s | 仅 2/4 题触发 |
+| `acon_o4k_h16k_r2` | `acon` | 2/4 | 0.69148 | 140 | 2,898,452 | 84.8% | 685,920.8 | 4 / 50 | 743.7s | 1552.1s | 过激压缩超时 |
+| `acon_o10k_h24k_r2` | `acon` | 2/4 | 0.92768 | 159 | 3,554,814 | 86.0% | 803,146.8 | 3 / 34 | 424.0s | 1587.9s | 高频摘要触发循环 |
+| **`acon_o16k_h48k_r4`** | `acon` | **4/4** | 0.92815 | **57** | **1,504,595** | 88.7% | **303,404.6** | 2 / 2 | 20.0s | 519.9s | **冻结胜出** |
+| **`acm_h8_r2`** | `acm` | **4/4** | **0.93830** | **48** | **1,416,166** | 87.2% | **304,831.6** | 1 / 1 | 10.1s | **507.7s** | **冻结胜出** |
+| `acm_h6_r2` | `acm` | 4/4 | 0.95322 | 82 | 2,328,706 | 89.6% | 450,139.6 | 1 / 5 | 52.5s | 704.8s | 长题步数膨胀 |
+
+---
+
+## 4. 恢复会话后的常用命令与下一步
+
+以下均在 worktree 根目录 `/home/zrw/mem_workspace_office/.worktrees/train-free-baselines` 执行。
+
+### 4.1 全量核心单测与集成测试（当前 `163 passed, 1 skipped`）
+
+```sh
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/pytest \
+  tests/workbuddy_office/test_obs_masking_core.py \
+  tests/workbuddy_office/test_acon_core.py \
+  tests/workbuddy_office/test_acm_core.py \
+  tests/workbuddy_office/test_trainfree_baselines_proxy.py \
+  tests/workbuddy_office/test_trainfree_baselines_eval.py \
+  tests/workbuddy_office/test_comem_core.py \
+  tests/workbuddy_office/test_strict_proxy.py \
+  tests/workbuddy_office/test_strict_audit.py \
+  tests/workbuddy_office/test_single_strict_config.py \
+  tests/workbuddy_office/test_runtime_gate.py -q
+```
+
+### 4.2 启停本地 `Qwen3.5-4B` vLLM（运行 `acon` / `acm` 前先检查 GPU）
+
+```sh
+nvidia-smi --query-gpu=index,memory.used,memory.total,utilization.gpu --format=csv,noheader
+free -h
+
+# 选定空闲 GPU 后启动（示例 GPU=6, PORT=8145）
+docker run --detach --rm --pull never --name zrw-trainfree-qwen35-4b \
+  --gpus device=6 --shm-size 4g --publish 127.0.0.1:8145:8000 \
+  --mount type=bind,src=/data3/zrw/models/Qwen3.5-4B,dst=/model,readonly \
+  sha256:22bea3378819e053d989c577bcea71ded9cc80b7e63c7abb359389d673787f18 \
+  --model /model --served-model-name qwen35-4b --dtype bfloat16 \
+  --max-model-len 131072 --gpu-memory-utilization 0.85 --enable-prefix-caching
+
+curl -fsS http://127.0.0.1:8145/health
+```
+
+评测结束后务必清理：`docker rm -f zrw-trainfree-qwen35-4b` 并核对 `nvidia-smi`、`docker ps -a --filter name=zrw`。
+
+### 4.3 下一步：`val-closed-loop`（4 题）冻结配对评测
+
+```sh
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_trainfree_baselines_eval \
+  --run-dir "runs/val-closed-loop-trainfree-$(date +%Y%m%d-%H%M%S)" \
+  --groups full obs_masking_m6 acon_o16k_h48k_r4 acm_h8_r2 \
+  --tasks \
+    portfolio-valuation-limits-L4-009 \
+    warranty-recovery-allocation-L5-033 \
+    handbook-notice-insert-L3L4-030 \
+    delivery-package-readonly-diff \
+  --concurrency 2 --max-turns 60 --agent-timeout-sec 600 --trial-timeout-sec 720 \
+  --memory-base-url http://127.0.0.1:8145 \
+  --memory-model qwen35-4b \
+  --memory-api-key local
+```
