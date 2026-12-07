@@ -1,6 +1,6 @@
 # Office baseline 交接
 
-更新于 2026-12-06。**Stage 3.5 已通过，Stage 4 判定 `NO-GO`。** 后续 GRPO 小规模诊断验证了训练可行性，并观察到单轮闭环改善，正式扩训暂缓。本轮训练进程和评测容器已退出，所用 GPU 已释放。 [实验计划与判定规则](comem-office-feasibility-plan.md) · [GRPO 验证](#grpo-小规模验证)
+更新于 2026-12-06。初版 **Stage 4 判定 `NO-GO`**。基于 SFT v2 的 Plan B 四卡 GRPO 已完成 10 步，开发集 Stage 3.5 通过。随后的两轮配对闭环中，均分小幅增加，Actor 调用与输入 token 增加，交付包题有一次达到调用上限。训练与评测容器已退出，所用 GPU 已释放。 [实验计划与判定规则](comem-office-feasibility-plan.md) · [Plan B 结果](#plan-b-四卡-grpo)
 
 ## 最新结果
 
@@ -70,6 +70,15 @@
 - **训练与合并。** 单卡 A100 跑 3 轮 LoRA（21 步，耗时 640s，峰值显存 23.1 GiB），验证集 loss 由 `0.6851 → 0.5778`，合并权重存 `/data4/zrw/comem_office_sft/qwen35-4b-merged-v2`（`logits_finite=true`）。 [训练摘要](../runs/stage3-sft-qwen35-v2/train_summary.json)
 - **过闸检验 B（原 11 边界 `G=8` 抽检，全面通过）。** 88 份生成 **0 截断**，`crypto-backtest::seq38::cov30` 截断率由 **62.5% → 0.0%**，平均生成长度由 `1,025.8 → 881.9 tokens`；`crypto-backtest` 打破 `0/64` 零命中壁垒（`2/32`，适配均分 `2.134 → 3.379`）；收尾边界 `seq32` 收尾率翻倍（**12.5% → 25.0%**，`G=8` 命中率 100%）；整体 `G=8` 混合信号率由 `51.0% → 63.6%`。 [G=8 门控报告](../runs/sft-v2-gate-g8-20261206/group8_analysis.json)
 - **过闸检验 A（Stage 3.5 开发集 4 题回归，附带掉分提醒）。** 4/4 正常结束、0 截断、0 记忆故障；合同题调用数由 `G4` 的 60 步压回 **14 步**（1 次压缩、615 tokens），但合同题得分降为 `0.6538`，四题均分 `0.84880`（相对 `G0` `0.94145` 掉分 `0.09265 > 0.05`；其中未压缩的 `analyst-forecast` 由 `0.9067 → 0.8333` 属 Actor 自身波动）。GRPO 完成后需重点复验合同题得分恢复情况。 [Stage 3.5 SFT v2 汇总](../runs/stage35-dev-regression-sft-v2/summary.json)
+
+### Plan B 四卡 GRPO
+
+- 初次 Plan B 在两张 DDP 卡加载模型后退出，未写出训练步或 adapter。同期内核日志在 GPU 5、6 上记录了 `AMD-Vi IO_PAGE_FAULT`。仅对实验进程设置 `NCCL_P2P_DISABLE=1` 后，同两卡通过 NCCL all-reduce 和 DDP 反向传播，在 GPU 1、4 rollout 与 GPU 5、6 训练的拓扑上跑通真实 Office 单步。 [初次日志](../runs/stage2-grpo-v2-planb-pipeline.log) · [NCCL 探针](../runs/stage2-grpo-nccl-probe-9gWXzw/probe.log)
+- 单步使用 Plan B 池最长收尾边界（27,835 tokens），8 份候选全部正常结束并获得冻结 Actor 评分，其中 6 份收尾匹配。128 个 LoRA 张量变化，训练卡峰值保留显存 26,616 和 27,688 MiB。已复核整个池的 37 个边界来自 6 道训练题，其中 5 个为收尾边界，全部满足 29,000-token prompt 上限。 [单步指标](../runs/stage2-grpo-office-smoke-o6wYwh/training/metrics.json) · [逐候选审计](../runs/stage2-grpo-office-smoke-o6wYwh/training/office_rewards.jsonl)
+- 完整训练配置为 `G=8`、37 个边界、1 轮、每步最多 4 个边界。训练后先对照冻结的 G0 开发集结果执行 Stage 3.5，四题正常结束、零截断、零记忆故障且平均掉分不超过 0.05 才启动配对闭环。 [流水线](../scripts/workbuddy_office/run_stage2_grpo_pipeline.sh) · [开发集验收入口](../scripts/workbuddy_office/check_comem_grpo_dev_gate.py)
+- 四卡完整训练共 10 次优化器更新，耗时 39 分 20 秒，逐步保存 10 个检查点。296 份候选中 295 份获得评分，1 份因长度截断被拒，37 组中 34 组有奖励分差。最终 256 个 LoRA 张量变化，两训练卡峰值保留显存 30,554 和 31,324 MiB。权重已合并至 `/data4/zrw/comem_office_sft/qwen35-4b-sftv2-grpo-planb-a100-recovery-20261206-190332`。 [完整训练指标](../runs/stage2-grpo-v2-planb-a100-recovery-20261206-190332/training/metrics.json) · [流水线日志](../runs/stage2-grpo-v2-planb-a100-recovery-20261206-190332/pipeline.log)
+- **开发集 Stage 3.5 通过。** 四题正常结束，零输出截断、零记忆故障，均分 0.96385，冻结 G0 均分 0.94145。合同抽取在 SFT v2 和本轮 GRPO 的单次回归中分别得 0.6538 和 0.9615，Actor 调用 14 和 22 次，实际压缩 1 和 2 次。分析师预测与基金表格两题均未触发压缩。 [开发集判定](../runs/stage2-grpo-v2-planb-a100-recovery-20261206-190332/eval/dev_gate_result.json) · [逐题结果](../runs/stage2-grpo-v2-planb-a100-recovery-20261206-190332/eval/grpo-dev/summary.json)
+- **两轮配对闭环。** SFT v2 → SFT v2 + GRPO 的均分为 0.88465 → 0.89736，Actor 调用 95 → 132，输入 token 3,426,852 → 4,268,926（+24.6%），正常收尾 8/8 → 7/8。估值题均分 0.8327 → 0.9151，GRPO 组两次均未触发压缩。第二轮交付包在 GRPO 组实际压缩 8 次，达到 60 次 Actor 调用上限，得分 0.9277。同轮 SFT v2 用 11 次调用正常结束，得分 0.9398。该题贡献了 49 次额外调用，其余七个配对试验合计少 12 次。流水线退出码为 0，训练和评测的容器及 GPU 已释放。 [配对汇总](../runs/stage2-grpo-v2-planb-a100-recovery-20261206-190332/eval/paired_summary.json) · [第二轮 GRPO 逐题结果](../runs/stage2-grpo-v2-planb-a100-recovery-20261206-190332/eval/grpo-r2/summary.json)
 
 ## 收尾问题对照
 

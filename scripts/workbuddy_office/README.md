@@ -80,6 +80,12 @@ PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
 
 训练版和基线的闭环比较应在权重冻结后进行，使用同一 vLLM 服务和 WorkBuddy 官方评分器。现训练入口已支持 `G=2..16`、多前缀梯度累积（`--prompts-per-step`）、并发 Actor 评分（`--actor-workers`），以及 `--auto-gpus` 多卡解耦训练（优先 4 卡：2 卡 vLLM rollout 实时热加载 LoRA + 2 卡 PyTorch DDP 训练；空闲不足 4 卡时自动降级为 2 卡 `1+1`）。 [入口参数](train_comem_grpo.py) · [多卡解耦实现](comem_grpo_vllm.py) · [TensorBoard 导出](comem_grpo_tensorboard.py) · [配对评测的方法与结果](../../docs/experiment-handoff.md#grpo-小规模验证)
 
+### SFT v2 Plan B
+
+核对 GPU 和主机内存后，将 `ALLOWED_GPUS` 设为可用的物理 GPU 编号并运行 `bash scripts/workbuddy_office/run_stage2_grpo_pipeline.sh`。A100 上的流水线给本次进程设置 `NCCL_P2P_DISABLE=1`，绕开 GPU 5、6 启动时观察到的 I/O 页故障。每次训练默认生成独立的 `runs/stage2-grpo-v2-planb-<ID>/training`，在 `metrics.json` 写入当前阶段，并逐步保存 LoRA 权重检查点及步数记录。
+
+可用 `PLANB_STOP_AFTER=train` 只训练，或用 `PLANB_STOP_AFTER=dev` 跑至开发集验收。已成功训练的 adapter 可用相同的 `PLANB_RUN_ID` 衔接后续评测。检查点包含 adapter 权重和训练记录，当前入口只接受完整 adapter 进入合并阶段。四题开发集达到 Stage 3.5 门槛后，流水线才开始配对闭环评测。 [流水线](run_stage2_grpo_pipeline.sh) · [开发集验收入口](check_comem_grpo_dev_gate.py) · [阶段判定](../../docs/comem-office-feasibility-plan.md)
+
 ## 50 题与结果核对
 
 - 单卡两路 smoke 让两个独立单题控制器共用一个 vLLM 端口。双卡 smoke 每卡运行一个模型副本，各用独立的端口和容器名。最近两题复测通过控制器设置了每题 600 秒的墙钟上限，`--max-turns` 单独限制 CBC 轮次。复测配置、排队指标和清理结果见[交接页](../../docs/experiment-handoff.md#摘要复测)。

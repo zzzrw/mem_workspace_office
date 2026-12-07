@@ -1,6 +1,6 @@
 # WorkBuddy Office baseline 评测
 
-当前工作区用于评估 WorkBuddy Office 上的上下文压缩。Stage 4 验收判定 `NO-GO`。后续已完成 GRPO 单卡链路验证及三项扩训前诊断（人工摘要收尾对照、Office 奖励器修复与 `temp=0` 复测、176 份 `G=4/8/16` 同源采样分析）；下一步拟先做精修同源 SFT v2，再推进 `G=8/16` 中规模 GRPO，封存集暂不解封。 [GRPO 与诊断结果](docs/experiment-handoff.md#grpo-小规模验证)
+当前工作区用于评估 WorkBuddy Office 上的上下文压缩。初版 Stage 4 验收判定 `NO-GO`。基于精修 SFT v2 的四卡 Plan B GRPO 已完成训练、通过四题开发集验收，并完成两轮配对闭环。配对均分小幅增加，Actor 输入 token 增加 24.6%，交付包题在 GRPO 组的一次试验达到 60 次调用上限。 [当前交接](docs/experiment-handoff.md#plan-b-四卡-grpo) · [Plan B 运行手册](scripts/workbuddy_office/README.md#sft-v2-plan-b)
 
 - [当前交接](docs/experiment-handoff.md)记录已验证结果、待解决事项和下一步。
 - [CoMem 分阶段实验计划](docs/comem-office-feasibility-plan.md)记录任务划分、验收规则和执行判定。
