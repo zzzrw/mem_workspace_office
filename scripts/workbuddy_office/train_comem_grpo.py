@@ -9,6 +9,7 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 from statistics import pvariance
 import time
 from typing import Any
@@ -526,6 +527,8 @@ def main(argv: list[str] | None = None) -> int:
 
     os.environ["HF_HUB_OFFLINE"] = "1"
     os.environ["TOKENIZERS_PARALLELISM"] = "false"
+    if backend == "vllm":
+        os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
 
     args.output_dir.mkdir(parents=True, exist_ok=False)
     report: dict[str, Any] = {
@@ -534,7 +537,9 @@ def main(argv: list[str] | None = None) -> int:
         "config": {key: str(value) if isinstance(value, Path) else value for key, value in vars(args).items()},
         "groups": [],
     }
+    report_path = args.output_dir / "metrics.json"
     started = time.monotonic()
+    atomic_write_json(report_path, report)
     try:
         if backend == "vllm":
             report = _vllm_multi_gpu_update(args, report)
@@ -542,7 +547,13 @@ def main(argv: list[str] | None = None) -> int:
             with ExitStack() as resources:
                 writer = resources.enter_context(open_writer(args.tensorboard_dir)) if args.tensorboard_dir else None
                 _single_update(args, report, writer)
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
+        if backend == "vllm":
+            # Rank zero can have recorded progress in a separate process.
+            try:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
         report.update(status="error", error_type=type(exc).__name__, error_message=str(exc))
         raise
     finally:
@@ -554,10 +565,15 @@ def main(argv: list[str] | None = None) -> int:
                 peak_allocated_mib=round(torch.cuda.max_memory_allocated() / 2**20, 2),
                 peak_reserved_mib=round(torch.cuda.max_memory_reserved() / 2**20, 2),
             )
-        atomic_write_json(args.output_dir / "metrics.json", report)
+        atomic_write_json(report_path, report)
     print(json.dumps(report, ensure_ascii=False, allow_nan=False))
     return 0 if report["status"] == "ok" else 2
 
 
+def _interrupt_on_sigterm(signum: int, _frame: Any) -> None:
+    raise KeyboardInterrupt(f"Received {signal.Signals(signum).name}")
+
+
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
     raise SystemExit(main())

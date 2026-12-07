@@ -180,6 +180,116 @@ def test_shard_items_for_ddp_even_and_uneven():
     assert o1[1]["mask"] == [0]
 
 
+def test_train_step_skips_masked_items_without_updating_momentum(monkeypatch):
+    torch = pytest.importorskip("torch")
+    parameter = torch.nn.Parameter(torch.tensor(0.0))
+    optimizer = torch.optim.SGD([parameter], lr=0.1, momentum=0.9)
+    forwarded = []
+
+    def fake_logps(model, prompt_ids, completion_ids, *, device, chunk_size):
+        forwarded.append(completion_ids)
+        return parameter.reshape(1)
+
+    monkeypatch.setattr(comem_grpo_vllm, "compute_completion_logps", fake_logps)
+    rank_args = {
+        "model": None,
+        "base_peft": None,
+        "optimizer": optimizer,
+        "trainable_params": [parameter],
+        "device": torch.device("cpu"),
+        "world_size": 1,
+        "rank": 0,
+        "config": SimpleNamespace(
+            ppo_epochs=1, beta=0.0, logp_chunk_size=1, epsilon_low=0.2, epsilon_high=0.2, grad_clip=10.0,
+        ),
+    }
+    active = {"prompt_ids": [1], "completion_ids": [2], "mask": [1], "advantage": 2.0}
+    truncated = {"prompt_ids": [1], "completion_ids": [3], "mask": [0], "advantage": -2.0}
+    update = comem_grpo_vllm._run_train_step_on_rank(step_items=[active, truncated], **rank_args)
+    assert update["loss"] == pytest.approx(-1.0)
+    assert update["optimizer_updates"] == 1
+    assert parameter.item() == pytest.approx(0.1)
+
+    no_update = comem_grpo_vllm._run_train_step_on_rank(step_items=[truncated], **rank_args)
+    assert no_update["optimizer_updates"] == 0
+    assert parameter.item() == pytest.approx(0.1)
+    assert forwarded == [[2]]
+
+
+def test_failed_vllm_training_preserves_partial_metrics(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text("{}", encoding="utf-8")
+    output_dir = tmp_path / "run"
+
+    def failed_update(args, report):
+        train_comem_grpo.atomic_write_json(
+            args.output_dir / "metrics.json", {**report, "phase": "training", "completed_steps": 1},
+        )
+        raise RuntimeError("rank exited")
+
+    monkeypatch.setattr(train_comem_grpo, "_vllm_multi_gpu_update", failed_update)
+    with pytest.raises(RuntimeError, match="rank exited"):
+        train_comem_grpo.main(["--backend", "vllm", "--model-dir", str(model_dir), "--output-dir", str(output_dir)])
+    metrics = json.loads((output_dir / "metrics.json").read_text(encoding="utf-8"))
+    assert metrics["status"] == "error"
+    assert metrics["phase"] == "training"
+    assert metrics["completed_steps"] == 1
+
+
+def test_ddp_launcher_closes_owned_rollouts_when_interrupted(tmp_path, monkeypatch):
+    pytest.importorskip("torch")
+    import torch.multiprocessing as mp
+
+    events = []
+
+    class FakeCluster:
+        clients = [SimpleNamespace(base_url="http://127.0.0.1:8140")]
+
+        def __enter__(self):
+            events.append("rollouts_started")
+            return self
+
+        def __exit__(self, *_):
+            events.append("rollouts_closed")
+
+    class FakeWorker:
+        def is_alive(self):
+            return "worker_terminated" not in events
+
+        def terminate(self):
+            events.append("worker_terminated")
+
+        def join(self, timeout):
+            events.append("worker_joined")
+
+    class FakeWorkers:
+        processes = [FakeWorker()]
+
+        def join(self):
+            raise KeyboardInterrupt
+
+    def fake_spawn(worker_entrypoint, args, nprocs, join):
+        assert args[2]["rollout_urls"] == ["http://127.0.0.1:8140"]
+        assert nprocs == 2 and join is False
+        return FakeWorkers()
+
+    monkeypatch.setattr(comem_grpo_vllm, "_make_rollout_cluster", lambda _: FakeCluster())
+    monkeypatch.setattr(comem_grpo_vllm, "query_gpu_memory_used", lambda: {5: 4, 6: 4})
+    monkeypatch.setattr(mp, "spawn", fake_spawn)
+    config = comem_grpo_vllm.VllmGrpoConfig(
+        model_dir=tmp_path, output_dir=tmp_path,
+        topology=comem_grpo_vllm.GpuTopology("custom", (4,), (5, 6), (), managed=True),
+    )
+    with pytest.raises(KeyboardInterrupt):
+        comem_grpo_vllm.run_vllm_grpo_training(
+            config=config, rows=[], examples=[], mode="synthetic", reward_kwargs={},
+            tensorboard_dir=None, base_report={"status": "started"},
+        )
+    assert events == ["rollouts_started", "worker_terminated", "worker_joined", "rollouts_closed"]
+
+
 # ---------------------------------------------------------------------------
 # 3. Parallel MaaS Actor reward scoring (ordering, thread safety, budget cap)
 # ---------------------------------------------------------------------------
@@ -334,6 +444,37 @@ def test_build_office_reward_validates_workers_and_actor_model(tmp_path):
             comem_grpo_reward.build_office_reward(dummy, tmp_path, max_workers=bad_workers)
     with pytest.raises(ValueError, match="frozen Actor"):
         comem_grpo_reward.build_office_reward(dummy, tmp_path, require_actor_model="deepseek-chat")
+
+
+def test_parallel_office_reward_audits_sibling_calls_after_actor_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(comem_grpo_reward, "load_credentials", lambda _: {})
+    monkeypatch.setattr(comem_grpo_reward, "resolve_credential", lambda env, creds: "test-key")
+
+    class FakeClient:
+        def __init__(self, **kwargs):
+            pass
+
+        def complete(self, payload):
+            example = _make_dummy_office_example()
+            reply = example["reference"]
+            if any("BROKEN" in (message.get("content") or "") for message in payload["messages"]):
+                reply["tool_calls"][0]["function"]["arguments"] = "{private body"
+            return {"choices": [{"message": reply, "finish_reason": "tool_calls"}]}
+
+    monkeypatch.setattr(comem_grpo_reward, "OpenAICompatibleChatClient", FakeClient)
+    audits = []
+    score_fn = comem_grpo_reward.build_office_reward(
+        [_make_dummy_office_example()], tmp_path, max_workers=2, on_audit=audits.append,
+    )
+    with pytest.raises(RuntimeError, match="Frozen Actor failed.*ToolArgumentsDecodeError"):
+        score_fn(completions=["BROKEN", "MATCH"], example_id=["ex-parallel"] * 2)
+
+    assert [entry["status"] for entry in audits] == ["actor_error", "scored"]
+    assert [entry["request_number"] for entry in audits] == [1, 2]
+    assert audits[0]["tool_name"] == "Read"
+    audit_text = (tmp_path / "office_rewards.jsonl").read_text(encoding="utf-8")
+    assert [json.loads(line) for line in audit_text.splitlines()] == audits
+    assert "private body" not in audit_text
 
 
 # ---------------------------------------------------------------------------

@@ -21,8 +21,10 @@ from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass
+from datetime import timedelta
 import hashlib
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -31,6 +33,7 @@ import shutil
 import socket
 from statistics import pvariance
 import subprocess
+import tempfile
 import time
 from typing import Any
 import uuid
@@ -56,6 +59,7 @@ DEFAULT_VLLM_FALLBACK_TOKENIZER_DIRS: tuple[Path, ...] = (
     Path("runs/stage35-dev-regression-20261206-003947/serving-model"),
 )
 DEFAULT_MAX_FREE_GPU_MIB = 256
+LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -175,6 +179,18 @@ def query_free_gpus(
         for gpu_id, used in usage.items()
         if used <= max_used_mib and (allowed is None or gpu_id in allowed)
     )
+
+
+def _require_free_training_gpus(gpu_ids: Sequence[int]) -> None:
+    gpu_usage = query_gpu_memory_used()
+    for gpu_id in gpu_ids:
+        used = gpu_usage.get(gpu_id)
+        if used is None:
+            raise RuntimeError(f"Training GPU {gpu_id} not found in nvidia-smi")
+        if used > DEFAULT_MAX_FREE_GPU_MIB:
+            raise RuntimeError(
+                f"Training GPU {gpu_id} already uses {used} MiB, above the {DEFAULT_MAX_FREE_GPU_MIB} MiB limit"
+            )
 
 
 def resolve_gpu_topology(
@@ -839,8 +855,8 @@ class VllmRolloutCluster:
                     "--max-loras", "2",
                     "--max-cpu-loras", "4",
                 ])
-                subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
                 self.container_names.append(name)
+                subprocess.check_call(cmd, stdout=subprocess.DEVNULL)
                 started_pairs.append((name, VllmRolloutClient(f"http://127.0.0.1:{port}", timeout_seconds=self.request_timeout_s)))
 
             deadline = time.monotonic() + self.startup_timeout_s
@@ -877,7 +893,7 @@ class VllmRolloutCluster:
                 raise RuntimeError(f"vLLM containers {names} did not become healthy within {self.startup_timeout_s}s")
 
             self.clients = [client for _, client in started_pairs]
-        except Exception:
+        except BaseException:
             self.close()
             raise
 
@@ -899,22 +915,11 @@ class VllmRolloutCluster:
                     (self.log_dir / f"{name}.log").write_text(logs.stdout + logs.stderr, encoding="utf-8")
                 except Exception:
                     pass
-            try:
-                subprocess.run(
-                    ["docker", "stop", "--time", "20", name],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=35,
-                    check=False,
-                )
-            finally:
-                subprocess.run(
-                    ["docker", "rm", "-f", name],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=15,
-                    check=False,
-                )
+            for args, timeout in ((["stop", "--time", "20", name], 35), (["rm", "-f", name], 15)):
+                try:
+                    subprocess.run(["docker", *args], capture_output=True, timeout=timeout, check=False)
+                except (OSError, subprocess.SubprocessError):
+                    LOGGER.warning("Unable to %s owned vLLM container %s", args[0], name, exc_info=True)
         self.container_names.clear()
 
     def sync_lora_adapter(self, adapter_dir: Path, step: int) -> dict[str, Any]:
@@ -1084,8 +1089,20 @@ def _run_train_step_on_rank(
     import torch
     import torch.distributed as dist
 
-    local_items = shard_items_for_ddp(step_items, world_size=world_size, rank=rank)
-    global_real_count = max(1, len(step_items))
+    # Keep the sampled batch denominator. A fully masked completion's contribution is zero.
+    global_real_count = len(step_items)
+    active_items = [item for item in step_items if any(item["mask"])]
+    if not active_items or (config.beta == 0.0 and not any(item["advantage"] for item in active_items)):
+        return {
+            "loss": 0.0,
+            "pg_loss": 0.0,
+            "kl": 0.0,
+            "clip_region": 0.0,
+            "valid_tokens": float(sum(sum(item["mask"]) for item in active_items) * config.ppo_epochs),
+            "grad_norm": 0.0,
+            "optimizer_updates": 0.0,
+        }
+    local_items = shard_items_for_ddp(active_items, world_size=world_size, rank=rank)
 
     # 1. Precompute frozen base-model reference logprobs via disable_adapter() (zero extra VRAM!).
     ref_logps_cpu: list[torch.Tensor | None] = [None] * len(local_items)
@@ -1093,7 +1110,7 @@ def _run_train_step_on_rank(
         base_peft.eval()
         with torch.no_grad(), base_peft.disable_adapter():
             for idx, item in enumerate(local_items):
-                if item["is_dummy"] or not any(item["mask"]):
+                if item["is_dummy"]:
                     continue
                 ref_lp = compute_completion_logps(
                     base_peft,
@@ -1113,7 +1130,7 @@ def _run_train_step_on_rank(
         base_peft.eval()
         with torch.no_grad():
             for idx, item in enumerate(local_items):
-                if item["is_dummy"] or not any(item["mask"]):
+                if item["is_dummy"]:
                     continue
                 old_lp = compute_completion_logps(
                     base_peft,
@@ -1132,7 +1149,6 @@ def _run_train_step_on_rank(
     kl_sum = 0.0
     clip_region_sum = 0.0
     valid_tokens_sum = 0.0
-    real_items_seen = 0
     grad_norm_val = 0.0
 
     for _inner in range(config.ppo_epochs):
@@ -1185,30 +1201,30 @@ def _run_train_step_on_rank(
                     kl_sum += float(out["kl"].item())
                     clip_region_sum += float(out["clip_region"].item())
                     valid_tokens_sum += float(out["valid_tokens"].item())
-                    real_items_seen += 1
 
                 del per_token_logps, old_lp, ref_lp, mask_t, out, scaled_loss
 
-        grad_norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, config.grad_clip)
+        grad_norm_t = torch.nn.utils.clip_grad_norm_(trainable_params, config.grad_clip, error_if_nonfinite=True)
         grad_norm_val = float(grad_norm_t.item() if isinstance(grad_norm_t, torch.Tensor) else grad_norm_t)
         optimizer.step()
 
     stats = torch.tensor(
-        [loss_sum, pg_loss_sum, kl_sum, clip_region_sum, valid_tokens_sum, float(real_items_seen)],
+        [loss_sum, pg_loss_sum, kl_sum, clip_region_sum, valid_tokens_sum],
         dtype=torch.float64,
         device=device,
     )
     if world_size > 1:
         dist.all_reduce(stats, op=dist.ReduceOp.SUM)
 
-    total_seen = max(1.0, float(stats[5].item()))
+    total_sampled = global_real_count * config.ppo_epochs
     return {
-        "loss": float(stats[0].item() / total_seen),
-        "pg_loss": float(stats[1].item() / total_seen),
-        "kl": float(stats[2].item() / total_seen),
-        "clip_region": float(stats[3].item() / total_seen),
+        "loss": float(stats[0].item() / total_sampled),
+        "pg_loss": float(stats[1].item() / total_sampled),
+        "kl": float(stats[2].item() / total_sampled),
+        "clip_region": float(stats[3].item() / total_sampled),
         "valid_tokens": float(stats[4].item()),
         "grad_norm": grad_norm_val,
+        "optimizer_updates": float(config.ppo_epochs),
     }
 
 
@@ -1238,6 +1254,9 @@ def _ddp_worker_entry(
 
     dist.init_process_group(backend="nccl", rank=rank, world_size=world_size, device_id=device)
     try:
+        # Rollout startup and Actor scoring can leave a training rank idle for minutes.
+        # Coordinate these CPU operations without spinning a training GPU in an NCCL barrier.
+        control_group = dist.new_group(backend="gloo", timeout=timedelta(minutes=30))
         _execute_vllm_grpo_loop(
             rank=rank,
             world_size=world_size,
@@ -1252,9 +1271,43 @@ def _ddp_worker_entry(
             tensorboard_dir=payload["tensorboard_dir"],
             report_path=payload["report_path"],
             base_report=payload["base_report"],
+            control_group=control_group,
+            injected_cluster=(
+                _make_rollout_cluster(config, clients=[
+                    VllmRolloutClient(url, timeout_seconds=config.vllm_request_timeout_s)
+                    for url in payload["rollout_urls"]
+                ])
+                if rank == 0
+                else None
+            ),
         )
     finally:
         dist.destroy_process_group()
+
+
+def _make_rollout_cluster(
+    config: VllmGrpoConfig, *, clients: list[VllmRolloutClient] | None = None,
+) -> VllmRolloutCluster:
+    max_model_len = config.vllm_max_model_len or min(
+        131072,
+        max(32768, config.max_prompt_tokens + config.max_completion_length + 1024),
+    )
+    return VllmRolloutCluster(
+        topology=config.topology,
+        model_dir=config.model_dir,
+        sync_dir=config.vllm_sync_dir or (config.output_dir / "vllm_lora_sync"),
+        container_sync_dir=config.vllm_container_sync_dir,
+        vllm_image=config.vllm_image,
+        tokenizer_dir=config.vllm_tokenizer_dir,
+        lora_r=config.lora_r,
+        max_model_len=max_model_len,
+        gpu_memory_utilization=config.vllm_gpu_memory_utilization,
+        port_base=config.vllm_port_base,
+        startup_timeout_s=config.vllm_startup_timeout_s,
+        request_timeout_s=config.vllm_request_timeout_s,
+        log_dir=config.output_dir / "vllm_logs",
+        clients=clients,
+    )
 
 
 def _execute_vllm_grpo_loop(
@@ -1272,6 +1325,7 @@ def _execute_vllm_grpo_loop(
     tensorboard_dir: Path | None,
     report_path: Path,
     base_report: dict[str, Any],
+    control_group: Any = None,
     injected_cluster: VllmRolloutCluster | None = None,
     injected_reward_fn: Callable[..., list[float]] | None = None,
 ) -> dict[str, Any] | None:
@@ -1283,6 +1337,14 @@ def _execute_vllm_grpo_loop(
 
     from scripts.workbuddy_office.comem_grpo_tensorboard import open_writer
 
+    report = dict(base_report) if rank == 0 else {}
+
+    def record_phase(phase: str) -> None:
+        if rank == 0:
+            report["phase"] = phase
+            atomic_write_json(report_path, report)
+
+    record_phase("loading_training_model")
     set_seed(config.seed + rank)
     torch.cuda.reset_peak_memory_stats(device)
 
@@ -1298,6 +1360,10 @@ def _execute_vllm_grpo_loop(
         else {}
     )
     trainable_params = list(trainable.values())
+    if world_size > 1:
+        if not _model_accepts_logits_to_keep(peft_model):
+            raise RuntimeError("DDP GRPO requires model.forward to support logits_to_keep")
+        record_phase("constructing_ddp")
     model = (
         DDP(peft_model, device_ids=[local_dev_idx], output_device=local_dev_idx, find_unused_parameters=False)
         if world_size > 1
@@ -1305,7 +1371,6 @@ def _execute_vllm_grpo_loop(
     )
     optimizer = torch.optim.AdamW(trainable_params, lr=config.learning_rate, weight_decay=config.weight_decay)
 
-    report = dict(base_report) if rank == 0 else {}
     writer = None
     audit_rows: list[dict[str, Any]] = []
     score_fn: Callable[..., list[float]] | None = None
@@ -1334,9 +1399,6 @@ def _execute_vllm_grpo_loop(
             if (token_id := getattr(base_cfg, name, None)) is not None
         ]
 
-        if tensorboard_dir is not None:
-            writer = open_writer(tensorboard_dir)
-
         if injected_reward_fn is not None:
             score_fn = injected_reward_fn
         elif mode == "office":
@@ -1345,7 +1407,7 @@ def _execute_vllm_grpo_loop(
             score_fn = build_office_reward(
                 examples,
                 config.output_dir,
-                on_audit=audit_rows.append if writer is not None else None,
+                on_audit=audit_rows.append if tensorboard_dir is not None else None,
                 **reward_kwargs,
             )
         else:
@@ -1358,6 +1420,7 @@ def _execute_vllm_grpo_loop(
             topology=asdict(config.topology),
             gpu=torch.cuda.get_device_name(device),
             prompt_lengths=prompt_lengths,
+            planned_steps=len(step_batches),
             trainable_parameters=sum(param.numel() for param in trainable.values()),
             lora_syncs=[],
             step_timings=[],
@@ -1365,35 +1428,7 @@ def _execute_vllm_grpo_loop(
         if len(rows) == 1:
             report.update(example_id=rows[0]["example_id"], prompt_tokens=len(rows[0]["prompt_ids"]))
 
-    max_model_len = config.vllm_max_model_len or min(
-        131072,
-        max(32768, config.max_prompt_tokens + config.max_completion_length + 1024),
-    )
-    sync_dir = config.vllm_sync_dir or (config.output_dir / "vllm_lora_sync")
-
-    cluster_ctx = (
-        injected_cluster
-        if (rank == 0 and injected_cluster is not None)
-        else (
-            VllmRolloutCluster(
-                topology=config.topology,
-                model_dir=config.model_dir,
-                sync_dir=sync_dir,
-                container_sync_dir=config.vllm_container_sync_dir,
-                vllm_image=config.vllm_image,
-                tokenizer_dir=config.vllm_tokenizer_dir,
-                lora_r=config.lora_r,
-                max_model_len=max_model_len,
-                gpu_memory_utilization=config.vllm_gpu_memory_utilization,
-                port_base=config.vllm_port_base,
-                startup_timeout_s=config.vllm_startup_timeout_s,
-                request_timeout_s=config.vllm_request_timeout_s,
-                log_dir=config.output_dir / "vllm_logs",
-            )
-            if rank == 0
-            else nullcontext()
-        )
-    )
+    cluster_ctx = (injected_cluster or _make_rollout_cluster(config)) if rank == 0 else nullcontext()
 
     log_history: list[dict[str, Any]] = []
     loss_values: list[float] = []
@@ -1403,10 +1438,15 @@ def _execute_vllm_grpo_loop(
     sync_total_s = 0.0
 
     try:
+        if rank == 0 and tensorboard_dir is not None:
+            writer = open_writer(tensorboard_dir)
+        if injected_cluster is None:
+            record_phase("starting_rollout_servers")
         with cluster_ctx as cluster:
             # Initial LoRA sync (step 0) validates hot-reload end-to-end before step 1.
             active_model_name = DEFAULT_VLLM_BASE_MODEL_NAME
             if rank == 0:
+                record_phase("synchronizing_initial_adapter")
                 init_dir = config.output_dir / ".sync_staging"
                 if init_dir.exists():
                     shutil.rmtree(init_dir)
@@ -1416,10 +1456,10 @@ def _execute_vllm_grpo_loop(
                 active_model_name = sync_info["lora_name"]
                 sync_total_s += sync_info["sync_elapsed_s"]
                 report["lora_syncs"].append(sync_info)
-                atomic_write_json(report_path, report)
+                record_phase("ready")
 
             if world_size > 1:
-                dist.barrier()
+                dist.barrier(group=control_group)
 
             for step_idx, batch_rows in enumerate(step_batches, start=1):
                 step_started = time.monotonic()
@@ -1428,6 +1468,8 @@ def _execute_vllm_grpo_loop(
                 reward_s = 0.0
 
                 if rank == 0:
+                    report["current_step"] = step_idx
+                    record_phase("generating_rollouts")
                     rollout_started = time.monotonic()
                     batch_completions = cluster.generate_batch(
                         batch_rows,
@@ -1443,6 +1485,7 @@ def _execute_vllm_grpo_loop(
                     rollout_s = round(time.monotonic() - rollout_started, 3)
                     rollout_total_s += rollout_s
 
+                    record_phase("scoring_rollouts")
                     reward_started_batch = time.monotonic()
                     for row, completions in zip(batch_rows, batch_completions, strict=True):
                         comp_texts = [c["text"] for c in completions]
@@ -1502,9 +1545,10 @@ def _execute_vllm_grpo_loop(
                     reward_s = round(time.monotonic() - reward_started_batch, 3)
                     reward_total_s += reward_s
 
+                record_phase("training")
                 if world_size > 1:
                     broadcast_box = [step_items] if rank == 0 else [None]
-                    dist.broadcast_object_list(broadcast_box, src=0)
+                    dist.broadcast_object_list(broadcast_box, src=0, group=control_group)
                     step_items = broadcast_box[0]
 
                 train_started = time.monotonic()
@@ -1525,35 +1569,44 @@ def _execute_vllm_grpo_loop(
                 if rank == 0:
                     train_total_s += train_s
                     loss_values.append(step_metrics["loss"])
+                    step_entry = {
+                        "step": step_idx,
+                        **step_metrics,
+                        "learning_rate": config.learning_rate,
+                        "rollout_s": rollout_s,
+                        "reward_s": reward_s,
+                        "train_s": train_s,
+                    }
+                    log_history.append(step_entry)
+                    adapter_to_sync = config.output_dir / ".sync_staging"
+                    save_checkpoint = config.save_every > 0 and step_idx % config.save_every == 0
+                    if save_checkpoint:
+                        record_phase("saving_checkpoint")
+                        ckpt_dir = config.output_dir / f"checkpoint-{step_idx}"
+                        with tempfile.TemporaryDirectory(dir=config.output_dir, prefix=".checkpoint-") as staged:
+                            staged_ckpt = Path(staged) / ckpt_dir.name
+                            peft_model.save_pretrained(str(staged_ckpt / "adapter"))
+                            atomic_write_json(
+                                staged_ckpt / "trainer_state.json",
+                                {"global_step": step_idx, "log_history": log_history},
+                            )
+                            staged_ckpt.rename(ckpt_dir)
+                        report["latest_checkpoint"] = str(ckpt_dir)
+                        adapter_to_sync = ckpt_dir / "adapter"
+                    else:
+                        peft_model.save_pretrained(str(adapter_to_sync))
 
                     # Sync updated LoRA weights to all vLLM rollout servers BEFORE next step!
-                    stage_dir = config.output_dir / ".sync_staging"
-                    if stage_dir.exists():
-                        shutil.rmtree(stage_dir)
-                    peft_model.save_pretrained(str(stage_dir))
-                    sync_info = cluster.sync_lora_adapter(stage_dir, step=step_idx)
-                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    record_phase("synchronizing_adapter")
+                    sync_info = cluster.sync_lora_adapter(adapter_to_sync, step=step_idx)
+                    if not save_checkpoint:
+                        shutil.rmtree(adapter_to_sync, ignore_errors=True)
                     active_model_name = sync_info["lora_name"]
                     sync_s = sync_info["sync_elapsed_s"]
                     sync_total_s += sync_s
                     report["lora_syncs"].append(sync_info)
 
-                    step_entry = {
-                        "step": step_idx,
-                        "loss": step_metrics["loss"],
-                        "pg_loss": step_metrics["pg_loss"],
-                        "kl": step_metrics["kl"],
-                        "clip_region": step_metrics["clip_region"],
-                        "valid_tokens": step_metrics["valid_tokens"],
-                        "grad_norm": step_metrics["grad_norm"],
-                        "learning_rate": config.learning_rate,
-                        "rollout_s": rollout_s,
-                        "reward_s": reward_s,
-                        "train_s": train_s,
-                        "sync_s": sync_s,
-                        "step_total_s": round(time.monotonic() - step_started, 3),
-                    }
-                    log_history.append(step_entry)
+                    step_entry.update(sync_s=sync_s, step_total_s=round(time.monotonic() - step_started, 3))
                     report["step_timings"].append({
                         "step": step_idx,
                         "rollout_s": rollout_s,
@@ -1566,19 +1619,15 @@ def _execute_vllm_grpo_loop(
                         add_scalars(writer, "train", {k: v for k, v in step_entry.items() if k != "step"}, step_idx)
                         writer.flush()
 
-                    if config.save_every > 0 and step_idx % config.save_every == 0:
-                        ckpt_dir = config.output_dir / f"checkpoint-{step_idx}"
-                        ckpt_dir.mkdir(parents=True, exist_ok=True)
-                        peft_model.save_pretrained(str(ckpt_dir / "adapter"))
-                        atomic_write_json(
-                            ckpt_dir / "trainer_state.json",
-                            {"global_step": step_idx, "log_history": log_history},
-                        )
-
-                    atomic_write_json(report_path, report)
+                    atomic_write_json(
+                        config.output_dir / "trainer_state.json",
+                        {"global_step": step_idx, "log_history": log_history},
+                    )
+                    report["completed_steps"] = step_idx
+                    record_phase("ready")
 
                 if world_size > 1:
-                    dist.barrier()
+                    dist.barrier(group=control_group)
 
             # Gather per-GPU peak memory across all training ranks.
             local_mem = {
@@ -1589,7 +1638,7 @@ def _execute_vllm_grpo_loop(
             }
             if world_size > 1:
                 gathered_mem: list[dict[str, Any] | None] = [None] * world_size
-                dist.all_gather_object(gathered_mem, local_mem)
+                dist.all_gather_object(gathered_mem, local_mem, group=control_group)
                 all_mem = [m for m in gathered_mem if m is not None]
             else:
                 all_mem = [local_mem]
@@ -1607,6 +1656,7 @@ def _execute_vllm_grpo_loop(
                 mean_loss = sum(loss_values) / max(1, len(loss_values))
                 report.update(
                     optimizer_steps=len(step_batches),
+                    optimizer_updates=sum(int(step["optimizer_updates"]) for step in log_history),
                     train_loss=mean_loss,
                     changed_adapter_tensors=changed_tensors,
                     max_abs_adapter_update=max_update,
@@ -1619,10 +1669,6 @@ def _execute_vllm_grpo_loop(
                         "train_total_s": round(train_total_s, 3),
                         "sync_total_s": round(sync_total_s, 3),
                     },
-                )
-                atomic_write_json(
-                    config.output_dir / "trainer_state.json",
-                    {"global_step": len(step_batches), "log_history": log_history},
                 )
                 if not math.isfinite(mean_loss):
                     raise RuntimeError("Non-finite training loss in vLLM GRPO training")
@@ -1638,7 +1684,7 @@ def _execute_vllm_grpo_loop(
                         adapter_dir=str(adapter_dir),
                         adapter_sha256=hash_adapter_dir(adapter_dir),
                     )
-                atomic_write_json(report_path, report)
+                record_phase("complete")
                 return report
             return None
     finally:
@@ -1662,6 +1708,11 @@ def run_vllm_grpo_training(
 
     report_path = config.output_dir / "metrics.json"
     world_size = len(config.topology.train_gpus)
+    base_report.update(topology=asdict(config.topology), phase="initializing_training_ranks")
+    if world_size > 1:
+        base_report["nccl_p2p_disable"] = os.environ.get("NCCL_P2P_DISABLE")
+    atomic_write_json(report_path, base_report)
+    _require_free_training_gpus(config.topology.train_gpus)
     if world_size == 1:
         physical_gpu = config.topology.train_gpus[0]
         local_dev_idx = physical_to_torch_device_index(physical_gpu)
@@ -1685,16 +1736,38 @@ def run_vllm_grpo_training(
         assert result is not None
         return result
 
-    master_port = _find_free_loopback_port(29500, set())
-    payload = {
-        "config": config,
-        "rows": rows,
-        "examples": examples,
-        "mode": mode,
-        "reward_kwargs": reward_kwargs,
-        "tensorboard_dir": tensorboard_dir,
-        "report_path": report_path,
-        "base_report": base_report,
-    }
-    mp.spawn(_ddp_worker_entry, args=(world_size, master_port, payload), nprocs=world_size, join=True)
+    # The launcher owns the rollout containers so rank failure cannot strand them.
+    base_report["phase"] = "starting_rollout_servers"
+    atomic_write_json(report_path, base_report)
+    with _make_rollout_cluster(config) as cluster:
+        _require_free_training_gpus(config.topology.train_gpus)
+        base_report["phase"] = "initializing_training_ranks"
+        atomic_write_json(report_path, base_report)
+        master_port = _find_free_loopback_port(29500, set())
+        payload = {
+            "config": config,
+            "rows": rows,
+            "examples": examples,
+            "mode": mode,
+            "reward_kwargs": reward_kwargs,
+            "tensorboard_dir": tensorboard_dir,
+            "report_path": report_path,
+            "base_report": base_report,
+            "rollout_urls": [client.base_url for client in cluster.clients],
+        }
+        workers = mp.spawn(_ddp_worker_entry, args=(world_size, master_port, payload), nprocs=world_size, join=False)
+        try:
+            while not workers.join():
+                pass
+        finally:
+            for worker in workers.processes:
+                if worker.is_alive():
+                    worker.terminate()
+            for worker in workers.processes:
+                worker.join(timeout=5)
+                if worker.is_alive():
+                    worker.kill()
+                    worker.join(timeout=5)
+                    if worker.is_alive():
+                        LOGGER.warning("Owned training process %s did not exit after SIGKILL", worker.pid)
     return json.loads(report_path.read_text(encoding="utf-8"))

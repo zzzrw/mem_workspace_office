@@ -17,7 +17,11 @@ from mem_demo.benchmarks.workbuddy_office.baselines.comem_core import (
     OfficeCoMemCore,
     _sanitize_summary_tail,
 )
-from mem_demo.benchmarks.workbuddy_office.strict_proxy import normalized_response, prepare_request
+from mem_demo.benchmarks.workbuddy_office.strict_proxy import (
+    ToolArgumentsDecodeError,
+    normalized_response,
+    prepare_request,
+)
 from mem_demo.credentials import load_credentials, resolve_credential
 from mem_demo.protocol import TaskSpec
 from mem_demo.session_middleware import completed_tool_turns
@@ -340,8 +344,10 @@ def build_office_reward(
             flags = compare_actor_actions(
                 row["reference"], row["reference_finish_reason"], choice["message"], choice["finish_reason"],
             )
-        except (RuntimeError, ValueError, KeyError, TypeError) as exc:
+        except (RuntimeError, ValueError, KeyError, TypeError, AttributeError) as exc:
             reason = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
+            if isinstance(exc, ToolArgumentsDecodeError):
+                audit.update(exc.audit_metadata)
             return None, {
                 **audit,
                 "status": "actor_error",
@@ -442,11 +448,13 @@ def build_office_reward(
                     results[idx] = future.result()
 
         rewards = []
+        first_error: str | None = None
         with state_lock:
             for idx, item in enumerate(items):
                 if budget_exhausted_idx is not None and idx == budget_exhausted_idx:
                     log_audit({**item["audit"], "status": "request_budget_exhausted"})
-                    raise RuntimeError(f"Office reward exhausted its {max_requests}-request budget")
+                    first_error = first_error or f"Office reward exhausted its {max_requests}-request budget"
+                    break
                 if item["rejected"]:
                     log_audit(item["audit"])
                     rewards.append(item["reward"])
@@ -454,8 +462,11 @@ def build_office_reward(
                 reward, record, error_msg = results[idx]
                 log_audit(record)
                 if error_msg is not None:
-                    raise RuntimeError(error_msg) from None
-                rewards.append(float(reward))
+                    first_error = first_error or error_msg
+                else:
+                    rewards.append(float(reward))
+        if first_error is not None:
+            raise RuntimeError(first_error) from None
         return rewards
 
     return office_action_consistency_reward
