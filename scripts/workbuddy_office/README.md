@@ -47,6 +47,21 @@ WB_OFFICE_COMEM_MAX_TOKENS=8192 \
 
 交付包题可单独启用 `--delivery-report-check`。单题入口搭配 `--task-id delivery-package-readonly-diff`，smoke 入口搭配 `--tasks delivery-package-readonly-diff`。它在 Actor 工具操作完成后只读检查当前报告的 YAML、必填项、计数和排序，并将结果反馈给 Actor。Harbor 仍对实际产物独立评分。该开关默认关闭，可在同一份冻结权重上做开关对照。`report.json` 记录检查状态、耗时和首次通过后新增的 Actor 调用数。
 
+## 跨域 CoMem 冒烟
+
+入口 `run_subset_comem` 支持 Code、Web 和 Security 的单题 CoMem 冒烟。它校验上游归档及评测配置，按题复制到私有运行目录。默认沿用 Office 的摘要参数和六种工具。Web 使用独立的视觉评分路由，Security 默认任务只读本地 SOC 日志。
+
+```sh
+PYTHONPATH=src .venv-office/bin/python -m scripts.workbuddy_office.run_subset_comem \
+  --subset code --preflight-only
+```
+
+`--preflight-only` 核对选题、Harbor 配置和评分路由。已有官方归档及配置可用 `--archive` 和 `--bench-config` 传入。实跑时先确认冻结 CoMem 模型服务已就绪，去掉 `--preflight-only`，设置 `--actor-url`，或由 `WB_OFFICE_UPSTREAM_URL` 提供 Actor 端点。摘要服务默认是 `http://127.0.0.1:8176` 上的 `sft-v2-grpo`。Web 默认裁判是 `qwen3-vl-plus`，可用 `--web-judge-model` 指定同一端点上的视觉模型。若 Security 镜像仓库无法访问且本机有相同的镜像，可加 `--security-local-sidecar`，入口会先验证镜像摘要。
+
+Web 首次准备 Chromium 可用 `--build-only`，从运行目录的 `image-build.log` 查看实时构建进度。预构建沿用该题的构建超时，后续 Harbor 可复用 Docker 构建缓存。
+
+每题的 `report.json` 记录 Actor 调用、终止原因、摘要更新和注入、原生评分及清理状态。评分器没执行的试验会保留诊断信息，正式得分为空。
+
 ## GRPO 短训
 
 验证使用独立环境 `/data3/zrw/venv-grpo/bin/python`，安装了 TRL 1.19.0、Transformers 5.26.0 和 PEFT 0.22.0。训练入口直接加载本地 G4 权重，摘要生成和 LoRA 更新在同一张 GPU 上执行。冻结的 `deepseek-v4.1-flash` Actor 通过现有 MAAS 路由给候选摘要评分。 [已验证的环境和参数](../../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json)
