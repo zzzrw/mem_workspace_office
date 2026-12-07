@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import secrets
 import threading
@@ -409,9 +410,33 @@ def _hg_core(identity: TrialIdentity) -> OfficeHGCore:
                         fixed_step_k=int(os.environ.get("WB_OFFICE_FIXED_STEP_K", "5")))
 
 
+def _resolve_memory_backend_config(label: str):
+    """Resolve OpenAI-compatible memory HTTP client, model name, and task instruction."""
+    from mem_demo.clients import JsonHttpClient
+
+    memory_url = os.environ.get("WB_OFFICE_MEMORY_BASE_URL", "")
+    memory_model = os.environ.get("WB_OFFICE_MEMORY_MODEL", "")
+    memory_key = os.environ.get("WB_OFFICE_MEMORY_API_KEY", "")
+    if not all((memory_url, memory_model, memory_key)):
+        raise RuntimeError(f"{label} Memory configuration is incomplete")
+    instruction = os.environ.get("WB_OFFICE_TASK_INSTRUCTION", "")
+    if not instruction:
+        raise RuntimeError(f"{label} task instruction is missing")
+    is_loopback = memory_url.startswith(("http://127.0.0.1", "http://localhost"))
+    timeout = float(os.environ.get("WB_OFFICE_COMEM_REQUEST_TIMEOUT_SECONDS", "600"))
+    memory_http = JsonHttpClient(
+        memory_url,
+        api_key_env="WB_OFFICE_MEMORY_API_KEY",
+        api_key=memory_key,
+        timeout_seconds=timeout,
+        max_retries=1,
+        allow_insecure_http=is_loopback,
+    )
+    return memory_http, memory_model, instruction
+
+
 def _comem_core(identity: TrialIdentity):
     """Build the per-Trial CoMem-style synchronous baseline adapter."""
-    from mem_demo.clients import JsonHttpClient
     from .baselines.comem_core import (
         COMEM_DEFAULT_MAX_OUTPUT_TOKENS,
         COMEM_DEFAULT_PROMPT_VERSION,
@@ -419,21 +444,7 @@ def _comem_core(identity: TrialIdentity):
         OpenAICompatibleSummarizer,
     )
 
-    memory_url = os.environ.get("WB_OFFICE_MEMORY_BASE_URL", "")
-    memory_model = os.environ.get("WB_OFFICE_MEMORY_MODEL", "")
-    memory_key = os.environ.get("WB_OFFICE_MEMORY_API_KEY", "")
-    if not all((memory_url, memory_model, memory_key)):
-        raise RuntimeError("CoMem Memory configuration is incomplete")
-    instruction = os.environ.get("WB_OFFICE_TASK_INSTRUCTION", "")
-    if not instruction:
-        raise RuntimeError("CoMem task instruction is missing")
-    is_loopback = memory_url.startswith(("http://127.0.0.1", "http://localhost"))
-    # Each trial submits to the shared vLLM scheduler. Allow time for both
-    # scheduler queueing and decoding a long summary.
-    timeout = float(os.environ.get("WB_OFFICE_COMEM_REQUEST_TIMEOUT_SECONDS", "600"))
-    memory_http = JsonHttpClient(memory_url, api_key_env="WB_OFFICE_MEMORY_API_KEY",
-                                 api_key=memory_key, timeout_seconds=timeout, max_retries=1,
-                                 allow_insecure_http=is_loopback)
+    memory_http, memory_model, instruction = _resolve_memory_backend_config("CoMem")
     max_tokens = int(os.environ.get("WB_OFFICE_COMEM_MAX_TOKENS", str(COMEM_DEFAULT_MAX_OUTPUT_TOKENS)))
     prompt_version = os.environ.get("WB_OFFICE_COMEM_PROMPT_VERSION", COMEM_DEFAULT_PROMPT_VERSION)
     repetition_detection = os.environ.get("WB_OFFICE_COMEM_REPETITION_DETECTION") == "1"
@@ -470,6 +481,95 @@ def _comem_core(identity: TrialIdentity):
     )
 
 
+def _obs_masking_core(identity: TrialIdentity):
+    """Build the per-Trial Observation Masking baseline adapter."""
+    from .baselines.obs_masking_core import (
+        OBS_MASK_DEFAULT_WINDOW,
+        OfficeObsMaskingCore,
+    )
+
+    instruction = os.environ.get("WB_OFFICE_TASK_INSTRUCTION", "")
+    if not instruction:
+        raise RuntimeError("ObsMasking task instruction is missing")
+    window_m = int(os.environ.get("WB_OFFICE_OBS_MASK_WINDOW", str(OBS_MASK_DEFAULT_WINDOW)))
+    return OfficeObsMaskingCore(
+        task=TaskSpec("workbuddy", "1.0", identity.task_id, instruction),
+        window_m=window_m,
+    )
+
+
+def _memory_disable_thinking_default_true() -> bool:
+    raw = os.environ.get("WB_OFFICE_MEMORY_DISABLE_THINKING")
+    if raw is None or raw == "":
+        return True
+    return raw == "1"
+
+
+def _acon_core(identity: TrialIdentity):
+    """Build the per-Trial ACON train-free baseline adapter."""
+    from .baselines.acon_core import ACONCompressor, OfficeACONCore
+
+    memory_http, memory_model, instruction = _resolve_memory_backend_config("ACON")
+    max_tokens = int(os.environ.get("WB_OFFICE_MEMORY_MAX_TOKENS", "2048"))
+    repetition_detection = os.environ.get("WB_OFFICE_MEMORY_REPETITION_DETECTION") == "1"
+    disable_thinking = _memory_disable_thinking_default_true()
+    temperature = float(os.environ.get("WB_OFFICE_MEMORY_TEMPERATURE", "0.0"))
+    obs_threshold = int(os.environ.get("WB_OFFICE_ACON_OBS_THRESHOLD", "4000"))
+    hist_threshold = int(os.environ.get("WB_OFFICE_ACON_HIST_THRESHOLD", "16000"))
+    keep_recent = int(os.environ.get("WB_OFFICE_ACON_KEEP_RECENT", "2"))
+    obs_guideline_path = os.environ.get("WB_OFFICE_ACON_OBS_GUIDELINE_PATH") or None
+    hist_guideline_path = os.environ.get("WB_OFFICE_ACON_HIST_GUIDELINE_PATH") or None
+    compressor = ACONCompressor(
+        memory_http,
+        memory_model,
+        max_output_tokens=max_tokens,
+        obs_guideline_path=obs_guideline_path,
+        hist_guideline_path=hist_guideline_path,
+        repetition_detection=repetition_detection,
+        disable_thinking=disable_thinking,
+        temperature=temperature,
+    )
+    return OfficeACONCore(
+        task=TaskSpec("workbuddy", "1.0", identity.task_id, instruction),
+        compressor=compressor,
+        obs_threshold_chars=obs_threshold,
+        hist_threshold_chars=hist_threshold,
+        keep_recent_turns=keep_recent,
+    )
+
+
+def _acm_core(identity: TrialIdentity):
+    """Build the per-Trial ACM train-free baseline adapter."""
+    from .baselines.acm_core import ACMContextLLM, OfficeACMCore
+
+    memory_http, memory_model, instruction = _resolve_memory_backend_config("ACM")
+    max_tokens = int(os.environ.get("WB_OFFICE_MEMORY_MAX_TOKENS", "2048"))
+    repetition_detection = os.environ.get("WB_OFFICE_MEMORY_REPETITION_DETECTION") == "1"
+    disable_thinking = _memory_disable_thinking_default_true()
+    temperature = float(os.environ.get("WB_OFFICE_MEMORY_TEMPERATURE", "0.0"))
+    soft_hint_turns = int(os.environ.get("WB_OFFICE_ACM_SOFT_HINT_TURNS", "6"))
+    keep_recent_turns = int(os.environ.get("WB_OFFICE_ACM_KEEP_RECENT", "0"))
+    max_virtual_rounds = int(os.environ.get("WB_OFFICE_ACM_MAX_VIRTUAL_ROUNDS", "4"))
+    run_root = os.environ.get("WB_OFFICE_RUN_ROOT")
+    archive_dir = (Path(run_root) / "acm_archives") if run_root else None
+    context_llm = ACMContextLLM(
+        memory_http,
+        memory_model,
+        max_output_tokens=max_tokens,
+        repetition_detection=repetition_detection,
+        disable_thinking=disable_thinking,
+        temperature=temperature,
+    )
+    return OfficeACMCore(
+        task=TaskSpec("workbuddy", "1.0", identity.task_id, instruction),
+        context_llm=context_llm,
+        archive_dir=archive_dir,
+        soft_hint_turns=soft_hint_turns,
+        keep_recent_turns=keep_recent_turns,
+        max_virtual_rounds=max_virtual_rounds,
+    )
+
+
 class _EmptyMemoryCore:
     """No-op core for the explicit empty-block comparison mode."""
 
@@ -486,7 +586,7 @@ def _memory_middleware(token: str) -> SessionMemoryMiddleware | None:
     mode = os.environ.get("WB_OFFICE_MEMORY_MODE", "passthrough")
     if mode == "passthrough":
         return None
-    if mode not in {"empty_block", "context", "hg", "comem"}:
+    if mode not in {"empty_block", "context", "hg", "comem", "obs_masking", "acon", "acm"}:
         raise RuntimeError("unsupported Office memory middleware mode")
     with _MEMORY_LOCK:
         if _MEMORY_MIDDLEWARE is not None:
@@ -506,6 +606,12 @@ def _memory_middleware(token: str) -> SessionMemoryMiddleware | None:
             core = _hg_core(identity)
         elif mode == "comem":
             core = _comem_core(identity)
+        elif mode == "obs_masking":
+            core = _obs_masking_core(identity)
+        elif mode == "acon":
+            core = _acon_core(identity)
+        elif mode == "acm":
+            core = _acm_core(identity)
         else:
             core = StrictJsonMemoryCore(
                 url=os.environ.get("WB_OFFICE_MEMORY_URL", ""),
@@ -513,7 +619,7 @@ def _memory_middleware(token: str) -> SessionMemoryMiddleware | None:
                 api_key=os.environ.get("WB_OFFICE_MEMORY_API_KEY", ""),
             )
         _MEMORY_MIDDLEWARE = SessionMemoryMiddleware(
-            core, mode="context" if mode in {"hg", "comem"} else mode)
+            core, mode="context" if mode in {"hg", "comem", "obs_masking", "acon", "acm"} else mode)
         _MEMORY_MIDDLEWARE.register(token, identity)
         return _MEMORY_MIDDLEWARE
 
@@ -582,6 +688,201 @@ async def health() -> dict[str, str]:
     return {"status": "ok", "mode": "deepseek-beta-strict"}
 
 
+def _build_upstream_payload(
+    forwarded: dict[str, Any],
+    original: dict[str, Any],
+    *,
+    route: str,
+    suite: str,
+    core: Any,
+    force_no_virtual: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    upstream = prepare_request(forwarded, route, suite=suite)
+    finish_audit: dict[str, Any] = {}
+    if suite == "office" and os.environ.get("WB_OFFICE_ACTOR_FINISH_GUIDANCE") == "1":
+        repeated = _add_office_finish_guidance(upstream["messages"], original["messages"])
+        finish_audit = {"actor_finish_guidance": True, "repeated_tool_turn_nudge": repeated}
+    if core is not None and hasattr(core, "augment_upstream_request") and callable(core.augment_upstream_request):
+        core.augment_upstream_request(upstream, force_no_virtual=force_no_virtual)
+    return upstream, finish_audit
+
+
+def _upstream_timeout_seconds() -> float:
+    raw = (os.environ.get("WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS") or "").strip()
+    if not raw:
+        return 120.0
+    try:
+        val = float(raw)
+    except ValueError:
+        return 120.0
+    if not math.isfinite(val) or val <= 0:
+        return 120.0
+    return val
+
+
+async def _call_upstream_actor(
+    upstream: dict[str, Any],
+    *,
+    key: str,
+    url: str,
+    audit_request_id: str,
+) -> tuple[dict[str, Any] | None, int, int, JSONResponse | None]:
+    actor_started = time.monotonic()
+    allowed_tools = frozenset(tool["function"]["name"] for tool in upstream["tools"])
+    upstream_timeout = _upstream_timeout_seconds()
+    for attempt in range(3):
+        phase, response, payload = "transport", None, None
+        try:
+            async with httpx.AsyncClient(timeout=upstream_timeout, verify=True, trust_env=False) as client:
+                response = await client.post(
+                    url,
+                    json=upstream,
+                    headers={"Authorization": f"Bearer {key}"},
+                )
+            if response.status_code != 200:
+                retryable = response.status_code in {408, 429, 500, 502, 503, 504} and attempt < 2
+                _audit({
+                    "status": "upstream_retry" if retryable else "upstream_rejected",
+                    "audit_request_id": audit_request_id,
+                    "http_status": response.status_code,
+                    "attempt": attempt + 1,
+                    "strict_tools": len(upstream["tools"]),
+                    "thinking": True,
+                    "max_tokens": upstream["max_tokens"],
+                })
+                if not retryable:
+                    return None, attempt + 1, 0, JSONResponse(
+                        {"error": "strict upstream rejected request", "upstream_status": response.status_code},
+                        status_code=502,
+                    )
+            else:
+                phase = "response_json"
+                payload = response.json()
+                phase = "response_validation"
+                result = normalized_response(payload, allowed_tools=allowed_tools)
+                actor_latency_ms = int((time.monotonic() - actor_started) * 1000)
+                return result, attempt + 1, actor_latency_ms, None
+        except (httpx.HTTPError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+            # Metadata only: exception strings and bodies may contain private content.
+            record = {
+                "audit_request_id": audit_request_id,
+                "status": "upstream_retry" if attempt < 2 else "upstream_or_response_error",
+                "attempt": attempt + 1,
+                "error_type": type(exc).__name__,
+                "phase": phase,
+                "upstream_status": response.status_code if response is not None else None,
+            }
+            safe_metadata = getattr(exc, "audit_metadata", None)
+            if isinstance(safe_metadata, dict):
+                record.update(safe_metadata)
+            if phase == "response_validation" and isinstance(payload, dict):
+                choices = payload.get("choices")
+                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+                    record["finish_reason"] = choices[0].get("finish_reason")
+                usage = payload.get("usage")
+                if isinstance(usage, dict):
+                    record["completion_tokens"] = usage.get("completion_tokens")
+            _audit(record)
+            if attempt == 2:
+                return None, attempt + 1, 0, JSONResponse(
+                    {"error": "strict upstream failed"},
+                    status_code=502,
+                )
+        await asyncio.sleep(0.5 * (attempt + 1))
+    return None, 3, 0, JSONResponse({"error": "strict upstream failed"}, status_code=502)
+
+
+def _record_actor_step(
+    *,
+    result: dict[str, Any],
+    upstream: dict[str, Any],
+    original: dict[str, Any],
+    audit_request_id: str,
+    attempts_used: int,
+    actor_latency_ms: int,
+    tools_schema_hash: str,
+    finish_audit: dict[str, Any],
+    memory_audit: dict[str, Any] | None,
+    internal_virtual_round: bool = False,
+    raw_returned_tool_names: list[str] | None = None,
+) -> None:
+    finish_reason = result["choices"][0].get("finish_reason")
+    assistant_msg = result["choices"][0]["message"]
+    delivered_tool_names = [
+        c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
+    ]
+    audit_record = {
+        "status": "ok",
+        "audit_request_id": audit_request_id,
+        "attempt": attempts_used,
+        "strict_tools": len(upstream["tools"]),
+        "actor_latency_ms": actor_latency_ms,
+        "finish_reason": finish_reason,
+        "internal_virtual_round": internal_virtual_round,
+        "all_tools_strict": all(t["function"].get("strict") is True for t in upstream["tools"]),
+        "thinking": upstream["thinking"]["type"],
+        "max_tokens": upstream["max_tokens"],
+        "incoming_roles": [m.get("role") for m in original.get("messages", [])],
+        "incoming_assistant_reasoning_keys": [
+            sorted(k for k in m if "reason" in k.lower())
+            for m in original.get("messages", [])
+            if isinstance(m, dict) and m.get("role") == "assistant"
+        ],
+        "reasoning_content_passed_back": any(
+            m.get("role") == "assistant" and bool(m.get("reasoning_content"))
+            for m in upstream["messages"]
+        ),
+        "returned_tool_names": delivered_tool_names,
+        **({"raw_returned_tool_names": raw_returned_tool_names} if raw_returned_tool_names is not None else {}),
+        "response_reasoning_content": bool(assistant_msg.get("reasoning_content")),
+        **finish_audit,
+    }
+    if memory_audit is not None:
+        audit_record["memory"] = memory_audit
+    usage = result.get("usage")
+    if isinstance(usage, dict):
+        for key_name in ("prompt_tokens", "completion_tokens",
+                         "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+            val = usage.get(key_name)
+            if type(val) is int:
+                audit_record[key_name] = val
+        details = usage.get("prompt_tokens_details")
+        if (
+            isinstance(details, dict)
+            and type(details.get("cached_tokens")) is int
+            and details["cached_tokens"] >= 0
+            and type(audit_record.get("prompt_tokens")) is int
+        ):
+            cached_tokens = details["cached_tokens"]
+            if "prompt_cache_hit_tokens" not in audit_record:
+                audit_record["prompt_cache_hit_tokens"] = cached_tokens
+            if "prompt_cache_miss_tokens" not in audit_record:
+                audit_record["prompt_cache_miss_tokens"] = max(
+                    0, audit_record["prompt_tokens"] - cached_tokens,
+                )
+    _audit(audit_record)
+    append_trajectory_event({
+        "event": "actor_step",
+        "audit_request_id": audit_request_id,
+        "task_id": os.environ.get("WB_OFFICE_TASK_ID", ""),
+        "sequence": memory_audit.get("sequence") if isinstance(memory_audit, dict) else None,
+        **({"duplicate": memory_audit.get("duplicate")} if isinstance(memory_audit, dict) else {}),
+        **finish_audit,
+        "tools_schema_hash": tools_schema_hash,
+        "finish_reason": finish_reason,
+        "internal_virtual_round": internal_virtual_round,
+        **({"raw_returned_tool_names": raw_returned_tool_names} if raw_returned_tool_names is not None else {}),
+        "original_messages": original.get("messages", []),
+        "projected_messages": upstream.get("messages", []),
+        "assistant_message": {
+            k: assistant_msg.get(k) for k in ("role", "content", "tool_calls")
+            if k in assistant_msg
+        },
+        "usage": usage if isinstance(usage, dict) else {},
+        "latency_ms": actor_latency_ms,
+    })
+
+
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
     route = os.environ.get("WB_OFFICE_ROUTE", "office-strict")
@@ -590,7 +891,11 @@ async def chat(request: Request):
     if not expected_token or not secrets.compare_digest(token, expected_token):
         return JSONResponse({"error": "invalid Office route"}, status_code=403)
     memory_audit: dict[str, Any] | None = None
+    core: Any = None
     finish_audit: dict[str, Any] = {}
+    delivery_audit: dict[str, Any] = {}
+    delivery_feedback = ""
+    suite = os.environ.get("WB_BENCH_SUBSET", "office")
     try:
         original = await request.json()
         forwarded = original
@@ -608,7 +913,10 @@ async def chat(request: Request):
             core = getattr(middleware, "core", None)
             if core is not None and hasattr(core, "project_request") and callable(core.project_request):
                 forwarded = core.project_request(original, sequence=memory_audit["sequence"])
-                injected = len(forwarded["messages"]) < len(original["messages"])
+                if hasattr(core, "projection_changed") and callable(core.projection_changed):
+                    injected = bool(core.projection_changed(original, forwarded))
+                else:
+                    injected = len(forwarded["messages"]) < len(original["messages"])
                 memory_audit["memory"].update(
                     injected=injected,
                     position="after_static_prefix" if injected else "none",
@@ -617,24 +925,28 @@ async def chat(request: Request):
                     memory_audit["memory"]["context_hash"] = None
             else:
                 forwarded = memory_result.body
-        suite = os.environ.get("WB_BENCH_SUBSET", "office")
-        upstream = prepare_request(forwarded, route, suite=suite)
-        if suite == "office" and os.environ.get("WB_OFFICE_ACTOR_FINISH_GUIDANCE") == "1":
-            repeated = _add_office_finish_guidance(upstream["messages"], original["messages"])
-            finish_audit = {"actor_finish_guidance": True, "repeated_tool_turn_nudge": repeated}
+        upstream, finish_audit = _build_upstream_payload(
+            forwarded,
+            original,
+            route=route,
+            suite=suite,
+            core=core,
+            force_no_virtual=False,
+        )
         if (suite == "office" and os.environ.get(CHECK_ENV) == "1"
                 and os.environ.get("WB_OFFICE_TASK_ID") == DELIVERY_TASK):
             run_root = os.environ.get("WB_OFFICE_RUN_ROOT")
-            status, feedback = "unavailable", ""
+            status = "unavailable"
             spans = completed_tool_turns(original["messages"])
             if run_root and spans and spans[-1][1] == len(original["messages"]):
                 check_started = time.monotonic()
-                status, feedback = await asyncio.to_thread(check_trial_report, Path(run_root))
-                finish_audit["delivery_report_check_ms"] = int((time.monotonic() - check_started) * 1000)
-            finish_audit["delivery_report_check"] = status
-            if feedback:
+                status, delivery_feedback = await asyncio.to_thread(check_trial_report, Path(run_root))
+                delivery_audit["delivery_report_check_ms"] = int((time.monotonic() - check_started) * 1000)
+            delivery_audit["delivery_report_check"] = status
+            finish_audit.update(delivery_audit)
+            if delivery_feedback:
                 upstream["messages"].append({
-                    "role": "user", "content": f"Office runtime report check: {feedback}",
+                    "role": "user", "content": f"Office runtime report check: {delivery_feedback}",
                 })
     except SessionMiddlewareError as exc:
         _audit({"status": "memory_error", "error_type": type(exc).__name__,
@@ -663,120 +975,128 @@ async def chat(request: Request):
     except ValueError:
         _audit({"status": "upstream_config_error", "error_type": "ValueError"})
         return JSONResponse({"error": "invalid Office upstream URL"}, status_code=503)
-    audit_request_id = secrets.token_hex(16)
-    actor_started = time.monotonic()
-    for attempt in range(3):
-        phase, response, payload = "transport", None, None
-        try:
-            async with httpx.AsyncClient(timeout=120, verify=True, trust_env=False) as client:
-                response = await client.post(url, json=upstream,
-                                             headers={"Authorization": f"Bearer {key}"})
-            if response.status_code != 200:
-                retryable = response.status_code in {408, 429, 500, 502, 503, 504} and attempt < 2
-                _audit({"status": "upstream_retry" if retryable else "upstream_rejected",
-                        "audit_request_id": audit_request_id,
-                        "http_status": response.status_code,
-                        "attempt": attempt + 1, "strict_tools": len(upstream["tools"]),
-                        "thinking": True, "max_tokens": upstream["max_tokens"]})
-                if not retryable:
-                    return JSONResponse({"error": "strict upstream rejected request",
-                                         "upstream_status": response.status_code}, status_code=502)
-            else:
-                phase = "response_json"
-                payload = response.json()
-                phase = "response_validation"
-                result = normalized_response(payload, allowed_tools=frozenset(
-                    tool["function"]["name"] for tool in upstream["tools"]))
-                break
-        except (httpx.HTTPError, ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            # Metadata only: exception strings and bodies may contain private content.
-            record = {"audit_request_id": audit_request_id,
-                      "status": ("upstream_retry" if attempt < 2 else
-                                  "upstream_or_response_error"), "attempt": attempt + 1,
-                      "error_type": type(exc).__name__, "phase": phase,
-                      "upstream_status": response.status_code if response is not None else None}
-            safe_metadata = getattr(exc, "audit_metadata", None)
-            if isinstance(safe_metadata, dict):
-                record.update(safe_metadata)
-            if phase == "response_validation" and isinstance(payload, dict):
-                choices = payload.get("choices")
-                if isinstance(choices, list) and choices and isinstance(choices[0], dict):
-                    record["finish_reason"] = choices[0].get("finish_reason")
-                usage = payload.get("usage")
-                if isinstance(usage, dict):
-                    record["completion_tokens"] = usage.get("completion_tokens")
-            _audit(record)
-            if attempt == 2:
-                return JSONResponse({"error": "strict upstream failed"}, status_code=502)
-        await asyncio.sleep(0.5 * (attempt + 1))
-    actor_latency_ms = int((time.monotonic() - actor_started) * 1000)
-    finish_reason = result["choices"][0].get("finish_reason")
-    audit_record = {
-        "status": "ok", "audit_request_id": audit_request_id,
-        "attempt": attempt + 1, "strict_tools": len(upstream["tools"]),
-        "actor_latency_ms": actor_latency_ms,
-        "finish_reason": finish_reason,
-        "all_tools_strict": all(t["function"].get("strict") is True for t in upstream["tools"]),
-        "thinking": upstream["thinking"]["type"], "max_tokens": upstream["max_tokens"],
-        "incoming_roles": [m.get("role") for m in original.get("messages", [])],
-        "incoming_assistant_reasoning_keys": [
-            sorted(k for k in m if "reason" in k.lower())
-            for m in original.get("messages", [])
-            if isinstance(m, dict) and m.get("role") == "assistant"
-        ],
-        "reasoning_content_passed_back": any(
-            m.get("role") == "assistant" and bool(m.get("reasoning_content"))
-            for m in upstream["messages"]
-        ), "returned_tool_names": [
-            c["function"]["name"] for c in (result["choices"][0]["message"].get("tool_calls") or [])
-        ], "response_reasoning_content": bool(
-            result["choices"][0]["message"].get("reasoning_content")
-        ),
-        **finish_audit,
-    }
-    if memory_audit is not None:
-        audit_record["memory"] = memory_audit
-    usage = result.get("usage")
-    if isinstance(usage, dict):
-        for key_name in ("prompt_tokens", "completion_tokens",
-                         "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
-            val = usage.get(key_name)
-            if type(val) is int:
-                audit_record[key_name] = val
-        details = usage.get("prompt_tokens_details")
+
+    virtual_round = 0
+    while True:
+        audit_request_id = secrets.token_hex(16)
+        result, attempts_used, actor_latency_ms, error_response = await _call_upstream_actor(
+            upstream,
+            key=key,
+            url=url,
+            audit_request_id=audit_request_id,
+        )
+        if error_response is not None:
+            return error_response
+        assert result is not None
+        assistant_msg = result["choices"][0]["message"]
+        raw_returned_tool_names: list[str] | None = None
         if (
-            isinstance(details, dict)
-            and type(details.get("cached_tokens")) is int
-            and details["cached_tokens"] >= 0
-            and type(audit_record.get("prompt_tokens")) is int
+            core is not None
+            and hasattr(core, "extract_virtual_tool_calls")
+            and callable(core.extract_virtual_tool_calls)
         ):
-            cached_tokens = details["cached_tokens"]
-            if "prompt_cache_hit_tokens" not in audit_record:
-                audit_record["prompt_cache_hit_tokens"] = cached_tokens
-            if "prompt_cache_miss_tokens" not in audit_record:
-                audit_record["prompt_cache_miss_tokens"] = max(
-                    0, audit_record["prompt_tokens"] - cached_tokens,
+            virtual_calls, cbc_calls = core.extract_virtual_tool_calls(assistant_msg)
+            if virtual_calls and not cbc_calls:
+                raw_returned_tool_names = [
+                    c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
+                ]
+                _record_actor_step(
+                    result=result,
+                    upstream=upstream,
+                    original=original,
+                    audit_request_id=audit_request_id,
+                    attempts_used=attempts_used,
+                    actor_latency_ms=actor_latency_ms,
+                    tools_schema_hash=tools_schema_hash,
+                    finish_audit=finish_audit,
+                    memory_audit=memory_audit,
+                    internal_virtual_round=True,
+                    raw_returned_tool_names=raw_returned_tool_names,
                 )
-    _audit(audit_record)
-    assistant_msg = result["choices"][0]["message"]
-    append_trajectory_event({
-        "event": "actor_step",
-        "audit_request_id": audit_request_id,
-        "task_id": os.environ.get("WB_OFFICE_TASK_ID", ""),
-        "sequence": memory_audit.get("sequence") if isinstance(memory_audit, dict) else None,
-        **({"duplicate": memory_audit.get("duplicate")} if isinstance(memory_audit, dict) else {}),
-        **finish_audit,
-        "tools_schema_hash": tools_schema_hash,
-        "finish_reason": finish_reason,
-        "original_messages": original.get("messages", []),
-        "projected_messages": upstream.get("messages", []),
-        "assistant_message": {
-            k: assistant_msg.get(k) for k in ("role", "content", "tool_calls")
-            if k in assistant_msg
-        },
-        "usage": usage if isinstance(usage, dict) else {},
-        "latency_ms": actor_latency_ms,
-    })
+                max_virtual_rounds = getattr(core, "max_virtual_rounds", 4)
+                if virtual_round >= max_virtual_rounds:
+                    _audit({"status": "memory_error", "error_type": "ACMVirtualRoundLimitExceeded"})
+                    return JSONResponse({"error": "ACM virtual tool round limit exceeded"}, status_code=502)
+                try:
+                    seq = memory_audit["sequence"] if isinstance(memory_audit, dict) else 0
+                    core.execute_virtual_tool_calls(
+                        virtual_calls,
+                        original["messages"],
+                        sequence=seq,
+                    )
+                    forwarded = core.project_request(original, sequence=seq)
+                    if isinstance(memory_audit, dict) and "memory" in memory_audit:
+                        injected = (
+                            bool(core.projection_changed(original, forwarded))
+                            if hasattr(core, "projection_changed") and callable(core.projection_changed)
+                            else len(forwarded["messages"]) < len(original["messages"])
+                        )
+                        memory_audit["memory"].update(
+                            injected=injected,
+                            position="after_static_prefix" if injected else "none",
+                        )
+                    virtual_round += 1
+                    upstream, finish_audit = _build_upstream_payload(
+                        forwarded,
+                        original,
+                        route=route,
+                        suite=suite,
+                        core=core,
+                        force_no_virtual=(virtual_round >= max_virtual_rounds),
+                    )
+                    if delivery_audit:
+                        finish_audit.update(delivery_audit)
+                    if delivery_feedback:
+                        upstream["messages"].append({
+                            "role": "user", "content": f"Office runtime report check: {delivery_feedback}",
+                        })
+                    tools_schema_hash = _write_tools_schema_once(upstream.get("tools", []))
+                except ToolsSchemaError as exc:
+                    _audit({
+                        "status": "tools_schema_error",
+                        "error_type": type(exc).__name__,
+                        **exc.audit_metadata,
+                    })
+                    status_code = 400 if exc.audit_metadata.get("reason") == "schema_mismatch" else 500
+                    return JSONResponse(
+                        {"error": "strict tools schema verification failed"},
+                        status_code=status_code,
+                    )
+                except Exception as exc:
+                    _audit({"status": "memory_error", "error_type": type(exc).__name__,
+                            "error_detail": str(exc)[:160]})
+                    return JSONResponse({"error": "ACM virtual tool execution failed"}, status_code=502)
+                continue
+            if virtual_calls and cbc_calls:
+                try:
+                    raw_returned_tool_names = [
+                        c["function"]["name"] for c in (assistant_msg.get("tool_calls") or [])
+                    ]
+                    seq = memory_audit["sequence"] if isinstance(memory_audit, dict) else 0
+                    core.execute_virtual_tool_calls(
+                        virtual_calls,
+                        original["messages"],
+                        sequence=seq,
+                    )
+                    assistant_msg["tool_calls"] = cbc_calls
+                except Exception as exc:
+                    _audit({"status": "memory_error", "error_type": type(exc).__name__,
+                            "error_detail": str(exc)[:160]})
+                    return JSONResponse({"error": "ACM virtual tool execution failed"}, status_code=502)
+        _record_actor_step(
+            result=result,
+            upstream=upstream,
+            original=original,
+            audit_request_id=audit_request_id,
+            attempts_used=attempts_used,
+            actor_latency_ms=actor_latency_ms,
+            tools_schema_hash=tools_schema_hash,
+            finish_audit=finish_audit,
+            memory_audit=memory_audit,
+            internal_virtual_round=False,
+            raw_returned_tool_names=raw_returned_tool_names,
+        )
+        break
     if not original.get("stream"):
         return JSONResponse(result)
 

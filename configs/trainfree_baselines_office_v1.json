@@ -1,0 +1,427 @@
+{
+  "version": "v1",
+  "frozen_at": "2026-12-07T00:25:00+08:00",
+  "tuning_split": "dev-regression",
+  "tuning_tasks": [
+    "analyst-forecast-extract-L3-018",
+    "contract-extract-L3-014",
+    "stock-fund-return-compare-L3-010",
+    "fund-product-table-normalize-L3-017"
+  ],
+  "sealed_splits_untouched": [
+    "val-closed-loop",
+    "test-sealed"
+  ],
+  "actor": {
+    "model": "deepseek-v4.1-flash",
+    "upstream_url": "https://llm-8i21v60ctya6ew8d.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/chat/completions",
+    "api_key_env": "MAAS_API_KEY",
+    "finish_guidance": false,
+    "max_turns": 60,
+    "agent_timeout_sec": 600.0
+  },
+  "memory_model": {
+    "model_dir": "/data3/zrw/models/Qwen3.5-4B",
+    "served_model_name": "qwen35-4b",
+    "disable_thinking": true,
+    "temperature": 0.0,
+    "max_output_tokens": 2048
+  },
+  "evidence_run_dir": "/home/zrw/mem_workspace_office/.worktrees/train-free-baselines/runs/dev-regression-trainfree-20261206-230506",
+  "baselines": {
+    "full": {
+      "group": "full",
+      "baseline": "full",
+      "extra_args": [],
+      "dev_regression_aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.93563,
+        "total_actor_calls": 68,
+        "total_prompt_tokens": 2226858,
+        "total_completion_tokens": 83269,
+        "total_cache_hit_tokens": 2085760,
+        "total_cache_miss_tokens": 141098,
+        "weighted_cache_hit_rate": 0.9366,
+        "effective_input_cost_units": 349674.0,
+        "compressed_tasks_count": 0,
+        "total_compression_count": 0,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 0,
+        "total_memory_completion_tokens": 0,
+        "total_memory_latency_ms": 0,
+        "total_wall_ms": 578047
+      }
+    },
+    "obs_masking": {
+      "group": "obs_masking_m6",
+      "baseline": "obs_masking",
+      "params": {
+        "window_m": 6
+      },
+      "extra_args": [
+        "--obs-mask-window",
+        "6"
+      ],
+      "selection_reason": "4/4 normal_termination, 4/4 tasks compressed (28 events vs 2/4 for M=10), highest mean reward (0.95685), aligned with K=6 window.",
+      "dev_regression_aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.95685,
+        "total_actor_calls": 60,
+        "total_prompt_tokens": 1787836,
+        "total_completion_tokens": 84175,
+        "total_cache_hit_tokens": 1116288,
+        "total_cache_miss_tokens": 671548,
+        "weighted_cache_hit_rate": 0.6244,
+        "effective_input_cost_units": 783176.8,
+        "compressed_tasks_count": 4,
+        "total_compression_count": 28,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 0,
+        "total_memory_completion_tokens": 0,
+        "total_memory_latency_ms": 0,
+        "total_wall_ms": 603868
+      }
+    },
+    "acon": {
+      "group": "acon_o16k_h48k_r4",
+      "baseline": "acon",
+      "params": {
+        "obs_threshold_chars": 16000,
+        "hist_threshold_chars": 48000,
+        "keep_recent_turns": 4
+      },
+      "extra_args": [
+        "--acon-obs-threshold",
+        "16000",
+        "--acon-hist-threshold",
+        "48000",
+        "--acon-keep-recent",
+        "4"
+      ],
+      "selection_reason": "Only ACON setting achieving 4/4 normal_termination with 0 rejections/failures; reduces Actor prompt tokens by 32.4% and effective cost units by 13.2% vs full with 20.0s total memory latency.",
+      "caveat": "Uses zero-shot static guidelines (ACON-init) with bare Qwen3.5-4B; tighter thresholds (o4k_h16k_r2, o10k_h24k_r2) dropped to 2/4 normal_termination.",
+      "dev_regression_aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.92815,
+        "total_actor_calls": 57,
+        "total_prompt_tokens": 1504595,
+        "total_completion_tokens": 68935,
+        "total_cache_hit_tokens": 1334656,
+        "total_cache_miss_tokens": 169939,
+        "weighted_cache_hit_rate": 0.8871,
+        "effective_input_cost_units": 303404.6,
+        "compressed_tasks_count": 2,
+        "total_compression_count": 2,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 52545,
+        "total_memory_completion_tokens": 1777,
+        "total_memory_latency_ms": 19998,
+        "total_wall_ms": 519878
+      }
+    },
+    "acm": {
+      "group": "acm_h8_r2",
+      "baseline": "acm",
+      "params": {
+        "soft_hint_turns": 8,
+        "keep_recent_turns": 2,
+        "max_virtual_rounds": 4
+      },
+      "extra_args": [
+        "--acm-soft-hint-turns",
+        "8",
+        "--acm-keep-recent",
+        "2",
+        "--acm-max-virtual-rounds",
+        "4"
+      ],
+      "selection_reason": "4/4 normal_termination, 0.93830 mean reward (+0.00267 vs full), lowest Actor calls (48 vs 68 in full), lowest wall time (507.7s), and 12.8% lower effective input cost.",
+      "caveat": "Prompt-guided train-free ACM (with keep_recent_turns=2 continuity); triggered archival on 1/4 short-to-medium dev tasks (contract-extract-L3-014) and 0 query_memory calls.",
+      "dev_regression_aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.9383,
+        "total_actor_calls": 48,
+        "total_prompt_tokens": 1416166,
+        "total_completion_tokens": 79533,
+        "total_cache_hit_tokens": 1234816,
+        "total_cache_miss_tokens": 181350,
+        "weighted_cache_hit_rate": 0.8719,
+        "effective_input_cost_units": 304831.6,
+        "compressed_tasks_count": 1,
+        "total_compression_count": 1,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 9084,
+        "total_memory_completion_tokens": 1092,
+        "total_memory_latency_ms": 10146,
+        "total_wall_ms": 507652
+      }
+    }
+  },
+  "all_dev_regression_groups": {
+    "full": {
+      "baseline": "full",
+      "extra_args": [],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.93563,
+        "total_actor_calls": 68,
+        "total_prompt_tokens": 2226858,
+        "total_completion_tokens": 83269,
+        "total_cache_hit_tokens": 2085760,
+        "total_cache_miss_tokens": 141098,
+        "weighted_cache_hit_rate": 0.9366,
+        "effective_input_cost_units": 349674.0,
+        "compressed_tasks_count": 0,
+        "total_compression_count": 0,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 0,
+        "total_memory_completion_tokens": 0,
+        "total_memory_latency_ms": 0,
+        "total_wall_ms": 578047
+      }
+    },
+    "obs_masking_m6": {
+      "baseline": "obs_masking",
+      "extra_args": [
+        "--obs-mask-window",
+        "6"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.95685,
+        "total_actor_calls": 60,
+        "total_prompt_tokens": 1787836,
+        "total_completion_tokens": 84175,
+        "total_cache_hit_tokens": 1116288,
+        "total_cache_miss_tokens": 671548,
+        "weighted_cache_hit_rate": 0.6244,
+        "effective_input_cost_units": 783176.8,
+        "compressed_tasks_count": 4,
+        "total_compression_count": 28,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 0,
+        "total_memory_completion_tokens": 0,
+        "total_memory_latency_ms": 0,
+        "total_wall_ms": 603868
+      }
+    },
+    "acon_o4k_h16k_r2": {
+      "baseline": "acon",
+      "extra_args": [
+        "--acon-obs-threshold",
+        "4000",
+        "--acon-hist-threshold",
+        "16000",
+        "--acon-keep-recent",
+        "2"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 2,
+        "mean_reward": 0.69148,
+        "total_actor_calls": 140,
+        "total_prompt_tokens": 2898452,
+        "total_completion_tokens": 108203,
+        "total_cache_hit_tokens": 2458368,
+        "total_cache_miss_tokens": 440084,
+        "weighted_cache_hit_rate": 0.8482,
+        "effective_input_cost_units": 685920.8,
+        "compressed_tasks_count": 4,
+        "total_compression_count": 50,
+        "total_rejected_count": 17,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 579490,
+        "total_memory_completion_tokens": 77875,
+        "total_memory_latency_ms": 743676,
+        "total_wall_ms": 1552055
+      }
+    },
+    "acm_h8_r2": {
+      "baseline": "acm",
+      "extra_args": [
+        "--acm-soft-hint-turns",
+        "8",
+        "--acm-keep-recent",
+        "2",
+        "--acm-max-virtual-rounds",
+        "4"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.9383,
+        "total_actor_calls": 48,
+        "total_prompt_tokens": 1416166,
+        "total_completion_tokens": 79533,
+        "total_cache_hit_tokens": 1234816,
+        "total_cache_miss_tokens": 181350,
+        "weighted_cache_hit_rate": 0.8719,
+        "effective_input_cost_units": 304831.6,
+        "compressed_tasks_count": 1,
+        "total_compression_count": 1,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 9084,
+        "total_memory_completion_tokens": 1092,
+        "total_memory_latency_ms": 10146,
+        "total_wall_ms": 507652
+      }
+    },
+    "obs_masking_m10": {
+      "baseline": "obs_masking",
+      "extra_args": [
+        "--obs-mask-window",
+        "10"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.93752,
+        "total_actor_calls": 66,
+        "total_prompt_tokens": 2313593,
+        "total_completion_tokens": 87405,
+        "total_cache_hit_tokens": 1661312,
+        "total_cache_miss_tokens": 652281,
+        "weighted_cache_hit_rate": 0.7181,
+        "effective_input_cost_units": 818412.2,
+        "compressed_tasks_count": 2,
+        "total_compression_count": 22,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 0,
+        "total_memory_completion_tokens": 0,
+        "total_memory_latency_ms": 0,
+        "total_wall_ms": 608605
+      }
+    },
+    "acon_o10k_h24k_r2": {
+      "baseline": "acon",
+      "extra_args": [
+        "--acon-obs-threshold",
+        "10000",
+        "--acon-hist-threshold",
+        "24000",
+        "--acon-keep-recent",
+        "2"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 2,
+        "mean_reward": 0.92768,
+        "total_actor_calls": 159,
+        "total_prompt_tokens": 3554814,
+        "total_completion_tokens": 132895,
+        "total_cache_hit_tokens": 3057408,
+        "total_cache_miss_tokens": 497406,
+        "weighted_cache_hit_rate": 0.8601,
+        "effective_input_cost_units": 803146.8,
+        "compressed_tasks_count": 3,
+        "total_compression_count": 34,
+        "total_rejected_count": 3,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 484334,
+        "total_memory_completion_tokens": 43233,
+        "total_memory_latency_ms": 423979,
+        "total_wall_ms": 1587917
+      }
+    },
+    "acm_h6_r2": {
+      "baseline": "acm",
+      "extra_args": [
+        "--acm-soft-hint-turns",
+        "6",
+        "--acm-keep-recent",
+        "2",
+        "--acm-max-virtual-rounds",
+        "4"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.95322,
+        "total_actor_calls": 82,
+        "total_prompt_tokens": 2328706,
+        "total_completion_tokens": 92465,
+        "total_cache_hit_tokens": 2087296,
+        "total_cache_miss_tokens": 241410,
+        "weighted_cache_hit_rate": 0.8963,
+        "effective_input_cost_units": 450139.6,
+        "compressed_tasks_count": 1,
+        "total_compression_count": 5,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 101617,
+        "total_memory_completion_tokens": 5029,
+        "total_memory_latency_ms": 52457,
+        "total_wall_ms": 704812
+      }
+    },
+    "acon_o16k_h48k_r4": {
+      "baseline": "acon",
+      "extra_args": [
+        "--acon-obs-threshold",
+        "16000",
+        "--acon-hist-threshold",
+        "48000",
+        "--acon-keep-recent",
+        "4"
+      ],
+      "aggregate": {
+        "tasks_total": 4,
+        "passed_count": 4,
+        "scored_count": 4,
+        "normal_termination_count": 4,
+        "mean_reward": 0.92815,
+        "total_actor_calls": 57,
+        "total_prompt_tokens": 1504595,
+        "total_completion_tokens": 68935,
+        "total_cache_hit_tokens": 1334656,
+        "total_cache_miss_tokens": 169939,
+        "weighted_cache_hit_rate": 0.8871,
+        "effective_input_cost_units": 303404.6,
+        "compressed_tasks_count": 2,
+        "total_compression_count": 2,
+        "total_rejected_count": 0,
+        "total_memory_failure_count": 0,
+        "total_memory_prompt_tokens": 52545,
+        "total_memory_completion_tokens": 1777,
+        "total_memory_latency_ms": 19998,
+        "total_wall_ms": 519878
+      }
+    }
+  }
+}

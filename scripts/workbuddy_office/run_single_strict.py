@@ -310,6 +310,14 @@ def _compute_normal_termination(
 
     if actor_steps:
         actor_calls = max(len(actor_steps), len(ok_rows)) if audit_exists else len(actor_steps)
+        cbc_turns = (
+            max(
+                sum(1 for row in actor_steps if not row.get("internal_virtual_round")),
+                sum(1 for row in ok_rows if not row.get("internal_virtual_round")),
+            )
+            if audit_exists
+            else sum(1 for row in actor_steps if not row.get("internal_virtual_round"))
+        )
         last = actor_steps[-1]
         raw_reason = last.get("finish_reason")
         last_finish_reason = raw_reason if raw_reason is None else str(raw_reason)
@@ -328,12 +336,20 @@ def _compute_normal_termination(
                     audit_finish = audit_raw_reason if audit_raw_reason is None else str(audit_raw_reason)
 
                     step_msg = step_row.get("assistant_message")
-                    step_pending_tools = bool(step_msg.get("tool_calls")) if isinstance(step_msg, dict) else False
-                    audit_pending_tools = bool(audit_row.get("returned_tool_names"))
+                    step_calls = step_msg.get("tool_calls") if isinstance(step_msg, dict) else None
+                    step_pending_tools = bool(step_calls)
+                    audit_tool_names = audit_row.get("returned_tool_names")
+                    audit_pending_tools = bool(audit_tool_names)
 
                     step_req_id = step_row.get("audit_request_id")
                     audit_req_id = audit_row.get("audit_request_id")
-                    if step_req_id is not None and audit_req_id is not None and step_req_id != audit_req_id:
+                    if (step_req_id is None) != (audit_req_id is None):
+                        reconciliation_ok = False
+                        break
+                    if step_req_id is not None and step_req_id != audit_req_id:
+                        reconciliation_ok = False
+                        break
+                    if bool(step_row.get("internal_virtual_round")) != bool(audit_row.get("internal_virtual_round")):
                         reconciliation_ok = False
                         break
                     if step_finish != audit_finish:
@@ -342,8 +358,18 @@ def _compute_normal_termination(
                     if step_pending_tools != audit_pending_tools:
                         reconciliation_ok = False
                         break
+                    if isinstance(step_calls, list) and isinstance(audit_tool_names, list):
+                        step_names = [
+                            c.get("function", {}).get("name")
+                            for c in step_calls
+                            if isinstance(c, dict) and isinstance(c.get("function"), dict)
+                        ]
+                        if step_names != audit_tool_names:
+                            reconciliation_ok = False
+                            break
     elif ok_rows:
         actor_calls = len(ok_rows)
+        cbc_turns = sum(1 for row in ok_rows if not row.get("internal_virtual_round"))
         last = ok_rows[-1]
         raw_reason = last.get("finish_reason")
         last_finish_reason = raw_reason if raw_reason is None else str(raw_reason)
@@ -354,10 +380,11 @@ def _compute_normal_termination(
             reconciliation_ok = False
     else:
         actor_calls = 0
+        cbc_turns = 0
 
     hit_max_turns = bool(
         max_turns is not None
-        and (actor_calls > max_turns or (actor_calls == max_turns and has_pending_tool_calls))
+        and (cbc_turns > max_turns or (cbc_turns == max_turns and has_pending_tool_calls))
     )
     normal_termination = bool(
         not has_error
@@ -383,8 +410,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task-id", default=TASK)
     parser.add_argument("--condition", choices=("A", "B", "C"))
-    parser.add_argument("--baseline", choices=("comem",))
+    parser.add_argument("--baseline", choices=("comem", "obs_masking", "acon", "acm"))
     parser.add_argument("--comem-k", type=int, default=4)
+    parser.add_argument("--obs-mask-window", type=int, default=10)
+    parser.add_argument("--acon-obs-threshold", type=int, default=4000)
+    parser.add_argument("--acon-hist-threshold", type=int, default=16000)
+    parser.add_argument("--acon-keep-recent", type=int, default=2)
+    parser.add_argument("--acm-soft-hint-turns", type=int, default=6)
+    parser.add_argument("--acm-keep-recent", type=int, default=0)
+    parser.add_argument("--acm-max-virtual-rounds", type=int, default=4)
     parser.add_argument("--max-turns", type=int)
     parser.add_argument("--agent-timeout-sec", type=float, default=600.0)
     parser.add_argument("--output", type=Path)
@@ -403,10 +437,26 @@ def main() -> int:
     if args.baseline == "comem":
         if args.comem_k < 1:
             parser.error("--comem-k must be positive")
+    elif args.baseline == "obs_masking":
+        if args.obs_mask_window < 1:
+            parser.error("--obs-mask-window must be positive")
+    elif args.baseline == "acon":
+        if args.acon_obs_threshold < 1 or args.acon_hist_threshold < 1:
+            parser.error("--acon-obs-threshold and --acon-hist-threshold must be positive")
+        if args.acon_keep_recent < 0:
+            parser.error("--acon-keep-recent must be non-negative")
+    elif args.baseline == "acm":
+        if args.acm_soft_hint_turns < 0:
+            parser.error("--acm-soft-hint-turns must be non-negative")
+        if args.acm_keep_recent < 0:
+            parser.error("--acm-keep-recent must be non-negative")
+        if args.acm_max_virtual_rounds < 1:
+            parser.error("--acm-max-virtual-rounds must be positive")
+    if args.baseline in {"comem", "acon", "acm"}:
         missing = [name for name in ("WB_OFFICE_MEMORY_BASE_URL", "WB_OFFICE_MEMORY_MODEL",
                                      "WB_OFFICE_MEMORY_API_KEY") if not os.environ.get(name)]
         if missing:
-            raise RuntimeError("CoMem configuration is incomplete: " + ", ".join(missing))
+            raise RuntimeError(f"{args.baseline} configuration is incomplete: " + ", ".join(missing))
     task_id = args.task_id
     # Convert TERM to an exception so the child and bridge get their scoped
     # shutdown in the finally path rather than being orphaned.
@@ -481,6 +531,25 @@ def main() -> int:
         bridge_env.update({"WB_OFFICE_MEMORY_MODE": "comem",
                            "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
                            "WB_OFFICE_COMEM_K": str(args.comem_k)})
+        result_condition = None
+    elif args.baseline == "obs_masking":
+        bridge_env.update({"WB_OFFICE_MEMORY_MODE": "obs_masking",
+                           "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
+                           "WB_OFFICE_OBS_MASK_WINDOW": str(args.obs_mask_window)})
+        result_condition = None
+    elif args.baseline == "acon":
+        bridge_env.update({"WB_OFFICE_MEMORY_MODE": "acon",
+                           "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
+                           "WB_OFFICE_ACON_OBS_THRESHOLD": str(args.acon_obs_threshold),
+                           "WB_OFFICE_ACON_HIST_THRESHOLD": str(args.acon_hist_threshold),
+                           "WB_OFFICE_ACON_KEEP_RECENT": str(args.acon_keep_recent)})
+        result_condition = None
+    elif args.baseline == "acm":
+        bridge_env.update({"WB_OFFICE_MEMORY_MODE": "acm",
+                           "WB_OFFICE_TASK_INSTRUCTION": target.instruction,
+                           "WB_OFFICE_ACM_SOFT_HINT_TURNS": str(args.acm_soft_hint_turns),
+                           "WB_OFFICE_ACM_KEEP_RECENT": str(args.acm_keep_recent),
+                           "WB_OFFICE_ACM_MAX_VIRTUAL_ROUNDS": str(args.acm_max_virtual_rounds)})
         result_condition = None
     else:
         bridge_env["WB_OFFICE_MEMORY_MODE"] = "passthrough"
@@ -614,8 +683,8 @@ def main() -> int:
                             for key in ("completed_steps", "compression_count")
                         ):
                             result["memory_close_error"] = "invalid memory metrics"
-                        elif args.baseline == "comem" and metrics.get("execution_mode") != "synchronous":
-                            result["memory_close_error"] = "invalid CoMem execution mode"
+                        elif args.baseline in {"comem", "obs_masking", "acon", "acm"} and metrics.get("execution_mode") != "synchronous":
+                            result["memory_close_error"] = f"invalid {args.baseline} execution mode"
                         else:
                             result["memory_metrics"] = metrics
                 except (httpx.HTTPError, ValueError, TypeError) as exc:
@@ -638,10 +707,18 @@ def main() -> int:
             audit_rows_finally, _ = _read_jsonl_dicts(audit_path)
             ok_rows = [row for row in audit_rows_finally if row.get("status") == "ok"]
             if ok_rows:
-                prompt_tok = sum(r.get("prompt_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_tokens"), int))
+                prompt_list = [r.get("prompt_tokens") for r in ok_rows if isinstance(r.get("prompt_tokens"), int)]
+                prompt_tok = sum(prompt_list)
                 comp_tok = sum(r.get("completion_tokens", 0) for r in ok_rows if isinstance(r.get("completion_tokens"), int))
                 hit_tok = sum(r.get("prompt_cache_hit_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_cache_hit_tokens"), int))
                 miss_tok = sum(r.get("prompt_cache_miss_tokens", 0) for r in ok_rows if isinstance(r.get("prompt_cache_miss_tokens"), int))
+                cache_split_calls = sum(
+                    1
+                    for r in ok_rows
+                    if isinstance(r.get("prompt_tokens"), int)
+                    and isinstance(r.get("prompt_cache_hit_tokens"), int)
+                    and isinstance(r.get("prompt_cache_miss_tokens"), int)
+                )
                 actor_lat = sum(r.get("actor_latency_ms", 0) for r in ok_rows if isinstance(r.get("actor_latency_ms"), int))
                 result["actor_usage"] = {
                     "ok_calls": len(ok_rows),
@@ -649,7 +726,11 @@ def main() -> int:
                     "completion_tokens": comp_tok,
                     "cache_hit_tokens": hit_tok,
                     "cache_miss_tokens": miss_tok,
-                    "cache_hit_rate": round(hit_tok / prompt_tok, 4) if prompt_tok > 0 else None,
+                    "cache_hit_rate": round(hit_tok / prompt_tok, 4) if prompt_tok > 0 and cache_split_calls == len(ok_rows) else (round(hit_tok / (hit_tok + miss_tok), 4) if (hit_tok + miss_tok) > 0 else None),
+                    "max_prompt_tokens": max(prompt_list) if prompt_list else 0,
+                    "mean_prompt_tokens_per_call": round(prompt_tok / len(prompt_list), 1) if prompt_list else 0.0,
+                    "usage_complete": bool(ok_rows) and cache_split_calls == len(ok_rows),
+                    "cache_split_calls": cache_split_calls,
                 }
                 result.setdefault("timing", {})["actor_latency_ms_total"] = actor_lat
         wall_ms = int((time.monotonic() - trial_started) * 1000)

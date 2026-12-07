@@ -62,6 +62,47 @@ Web 首次准备 Chromium 可用 `--build-only`，从运行目录的 `image-buil
 
 每题的 `report.json` 记录 Actor 调用、终止原因、摘要更新和注入、原生评分及清理状态。评分器没执行的试验会保留诊断信息，正式得分为空。
 
+### Train-free baseline（obs_masking / acon / acm）
+
+三种 train-free baseline 已集成到 `run_single_strict` 与配对评测器 `run_trainfree_baselines_eval`，在 `dev-regression` 上冻结的参数见 [trainfree_baselines_office_v1.json](../../configs/trainfree_baselines_office_v1.json) 与 [Train-free 交接文档](../../docs/trainfree-baselines-handoff.md)。
+
+- **`obs_masking`**（无需本地 GPU / vLLM，冻结 `M=6`）：
+
+```sh
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_single_strict \
+  --task-id stock-fund-return-compare-L3-010 \
+  --baseline obs_masking --obs-mask-window 6 --max-turns 60 --agent-timeout-sec 600
+```
+
+- **`acon` / `acm` 与全量 50 题跨盘归档**（需先启动本地 `Qwen3.5-4B` vLLM 服务；`--archive-dir` 会自动清理单题临时 `harness-rootfs.tar` / `harness-root/` / `.workspace/tmp/staged/` 并将完整产物原子归档至外部数据盘，默认设置 `WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS=300`）：
+
+```sh
+WB_OFFICE_MEMORY_BASE_URL=http://127.0.0.1:8145 \
+WB_OFFICE_MEMORY_MODEL=qwen35-4b \
+WB_OFFICE_MEMORY_API_KEY=local \
+WB_OFFICE_MEMORY_DISABLE_THINKING=1 \
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_trainfree_baselines_eval \
+  --run-dir "runs/.staging-full50-acon" \
+  --archive-dir "/data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/acon_o16k_h48k_r4" \
+  --groups acon_o16k_h48k_r4 --all-office-tasks \
+  --concurrency 2 --max-turns 60 --agent-timeout-sec 600 --trial-timeout-sec 720 --resume
+```
+
+- 多路独立进程跑完各组后，用 `--merge-summaries` 合并为统一 `summary.json` 与 `comparison.md`：
+
+```sh
+PYTHONPATH=".:src:upstream/workbuddy-bench/src" .venv-office/bin/python \
+  -m scripts.workbuddy_office.run_trainfree_baselines_eval \
+  --merge-summaries \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/full/summary.json \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/obs_masking_m6/summary.json \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/acon_o16k_h48k_r4/summary.json \
+    /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/acm_h8_r2/summary.json \
+  --merge-output /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207
+```
+
 ## GRPO 短训
 
 验证使用独立环境 `/data3/zrw/venv-grpo/bin/python`，安装了 TRL 1.19.0、Transformers 5.26.0 和 PEFT 0.22.0。训练入口直接加载本地 G4 权重，摘要生成和 LoRA 更新在同一张 GPU 上执行。冻结的 `deepseek-v4.1-flash` Actor 通过现有 MAAS 路由给候选摘要评分。 [已验证的环境和参数](../../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json)
