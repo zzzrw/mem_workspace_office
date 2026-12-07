@@ -316,6 +316,8 @@ def _extract_task_summary(task_id: str, task_dir: Path, returncode: int, timed_o
         "memory_latency_ms_total": mem.get("memory_latency_ms_total"),
         "memory_failure_count": mem.get("memory_failure_count"),
     })
+    if report.get("delivery_report_check"):
+        item["delivery_report_check_metrics"] = report.get("delivery_report_check_metrics")
     return item
 
 
@@ -352,6 +354,8 @@ def _build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--actor-model", default=None, help="Optional Actor model name")
     ap.add_argument("--api-key-env", default=None, help="Optional credential key name in credentials.local.json")
     ap.add_argument("--run-dir", type=Path, default=None, help="Optional custom output dir under runs/")
+    ap.add_argument("--delivery-report-check", action="store_true",
+                    help="Give the Actor read-only feedback on the public delivery audit report")
     return ap
 
 
@@ -403,6 +407,8 @@ def _build_task_command(task_id: str, task_dir: Path, args: argparse.Namespace) 
             "--comem-k",
             str(args.comem_k),
         ])
+    if getattr(args, "delivery_report_check", False):
+        cmd.append("--delivery-report-check")
     cmd.extend([
         "--max-turns",
         str(args.max_turns),
@@ -554,6 +560,11 @@ def _run_one_task(
 def main() -> int:
     ap = _build_parser()
     args = ap.parse_args()
+    if args.delivery_report_check:
+        from mem_demo.benchmarks.workbuddy_office.delivery_report_check import DELIVERY_TASK
+
+        if args.tasks != [DELIVERY_TASK]:
+            ap.error(f"--delivery-report-check requires --tasks {DELIVERY_TASK}")
     if args.per_result_char_cap is not None and args.per_result_char_cap < 1:
         ap.error("--per-result-char-cap must be a positive integer")
     if not math.isfinite(args.agent_timeout_sec) or args.agent_timeout_sec <= 0:
@@ -619,6 +630,7 @@ def main() -> int:
             "upstream_url": args.upstream_url,
             "actor_model": args.actor_model,
             "api_key_env": args.api_key_env,
+            "delivery_report_check": args.delivery_report_check,
         },
         "tasks": {},
     }

@@ -45,6 +45,8 @@ WB_OFFICE_COMEM_MAX_TOKENS=8192 \
 
 设置 `WB_OFFICE_ACTOR_FINISH_GUIDANCE=1` 可启用 Office Actor 收尾提示。连续三次相同工具调用得到相同结果时，Actor 会收到一次复核提醒。工具结果或任务要求变化后可以再次触发。轨迹记录是否触发，官方评分仍依据实际产物。
 
+交付包题可单独启用 `--delivery-report-check`。单题入口搭配 `--task-id delivery-package-readonly-diff`，smoke 入口搭配 `--tasks delivery-package-readonly-diff`。它在 Actor 工具操作完成后只读检查当前报告的 YAML、必填项、计数和排序，并将结果反馈给 Actor。Harbor 仍对实际产物独立评分。该开关默认关闭，可在同一份冻结权重上做开关对照。`report.json` 记录检查状态、耗时和首次通过后新增的 Actor 调用数。
+
 ## GRPO 短训
 
 验证使用独立环境 `/data3/zrw/venv-grpo/bin/python`，安装了 TRL 1.19.0、Transformers 5.26.0 和 PEFT 0.22.0。训练入口直接加载本地 G4 权重，摘要生成和 LoRA 更新在同一张 GPU 上执行。冻结的 `deepseek-v4.1-flash` Actor 通过现有 MAAS 路由给候选摘要评分。 [已验证的环境和参数](../../runs/office-grpo-validation-20261206-YIEsUn/training/metrics.json)

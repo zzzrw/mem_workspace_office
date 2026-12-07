@@ -26,6 +26,9 @@ from mem_demo.session_middleware import (
     completed_tool_turns,
 )
 from mem_demo.benchmarks.workbuddy_office.hg_core import OfficeHGCore
+from mem_demo.benchmarks.workbuddy_office.delivery_report_check import (
+    CHECK_ENV, DELIVERY_TASK, check_trial_report,
+)
 from mem_demo.benchmarks.workbuddy_office.trajectory_log import append_trajectory_event
 from mem_demo.protocol import TaskSpec
 
@@ -587,7 +590,7 @@ async def chat(request: Request):
     if not expected_token or not secrets.compare_digest(token, expected_token):
         return JSONResponse({"error": "invalid Office route"}, status_code=403)
     memory_audit: dict[str, Any] | None = None
-    finish_audit: dict[str, bool] = {}
+    finish_audit: dict[str, Any] = {}
     try:
         original = await request.json()
         forwarded = original
@@ -619,6 +622,20 @@ async def chat(request: Request):
         if suite == "office" and os.environ.get("WB_OFFICE_ACTOR_FINISH_GUIDANCE") == "1":
             repeated = _add_office_finish_guidance(upstream["messages"], original["messages"])
             finish_audit = {"actor_finish_guidance": True, "repeated_tool_turn_nudge": repeated}
+        if (suite == "office" and os.environ.get(CHECK_ENV) == "1"
+                and os.environ.get("WB_OFFICE_TASK_ID") == DELIVERY_TASK):
+            run_root = os.environ.get("WB_OFFICE_RUN_ROOT")
+            status, feedback = "unavailable", ""
+            spans = completed_tool_turns(original["messages"])
+            if run_root and spans and spans[-1][1] == len(original["messages"]):
+                check_started = time.monotonic()
+                status, feedback = await asyncio.to_thread(check_trial_report, Path(run_root))
+                finish_audit["delivery_report_check_ms"] = int((time.monotonic() - check_started) * 1000)
+            finish_audit["delivery_report_check"] = status
+            if feedback:
+                upstream["messages"].append({
+                    "role": "user", "content": f"Office runtime report check: {feedback}",
+                })
     except SessionMiddlewareError as exc:
         _audit({"status": "memory_error", "error_type": type(exc).__name__,
                 "error_detail": str(exc)})

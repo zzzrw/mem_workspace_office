@@ -7,6 +7,7 @@ value is written to a config, command line, or log by this controller.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import math
 import os
@@ -25,6 +26,7 @@ import httpx
 import yaml
 
 from mem_demo.benchmarks.workbuddy_office.environment import office_python
+from mem_demo.benchmarks.workbuddy_office.delivery_report_check import CHECK_ENV, DELIVERY_TASK
 
 from mem_demo.benchmarks.workbuddy_office.docker_compat import (
     _docker_snapshot,
@@ -386,7 +388,11 @@ def main() -> int:
     parser.add_argument("--max-turns", type=int)
     parser.add_argument("--agent-timeout-sec", type=float, default=600.0)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--delivery-report-check", action="store_true",
+                        help="Give the Actor read-only feedback on the public delivery audit report")
     args = parser.parse_args()
+    if args.delivery_report_check and args.task_id != DELIVERY_TASK:
+        parser.error(f"--delivery-report-check is only supported for {DELIVERY_TASK}")
     if args.max_turns is not None and args.max_turns < 1:
         raise ValueError("--max-turns must be a positive integer")
     if not math.isfinite(args.agent_timeout_sec) or args.agent_timeout_sec <= 0:
@@ -440,6 +446,7 @@ def main() -> int:
         "actor_model": actor_model, "upstream_url": upstream_url, "api_key_env": api_key_env,
         "agent_timeout_sec": args.agent_timeout_sec,
         "agent_timeout_multiplier": 1.0,
+        "delivery_report_check": args.delivery_report_check,
     }, indent=2) + "\n")
     env = os.environ.copy()
     source_root = SOURCE
@@ -452,6 +459,8 @@ def main() -> int:
     os.environ["CBC_API_KEY"] = token
     env["WB_OFFICE_RUN_ROOT"] = str(root)
     env["WB_OFFICE_HARNESS_IMAGE"] = image
+    env[CHECK_ENV] = str(int(args.delivery_report_check))
+    env["WB_OFFICE_TASK_ID"] = task_id
     bridge_env = {**env, "DEEPSEEK_API_KEY": key, "WB_OFFICE_ROUTE": "office-strict",
                   "WB_OFFICE_DEEPSEEK_MODEL": actor_model,
                   "WB_OFFICE_UPSTREAM_URL": upstream_url,
@@ -483,7 +492,8 @@ def main() -> int:
                     "condition": result_condition, "baseline": args.baseline,
                     "actor_model": actor_model, "upstream_url": upstream_url, "api_key_env": api_key_env,
                     "agent_timeout_sec": args.agent_timeout_sec,
-                    "agent_timeout_multiplier": 1.0}
+                    "agent_timeout_multiplier": 1.0,
+                    "delivery_report_check": args.delivery_report_check}
     try:
         with (root / "bridge.log").open("wb") as stream:
             bridge = subprocess.Popen(
@@ -564,6 +574,16 @@ def main() -> int:
             result["memory_error_types"] = sorted(set(memory_errors))
         from mem_demo.benchmarks.workbuddy_office.strict_audit import completed_calls
         completed_audit, retries = completed_calls(audit)
+        if args.delivery_report_check:
+            check_statuses = [row.get("delivery_report_check") for row in completed_audit]
+            first_pass = next((index for index, status in enumerate(check_statuses, 1)
+                               if status == "passed"), None)
+            result["delivery_report_check_metrics"] = {
+                "statuses": dict(Counter(status for status in check_statuses if status)),
+                "first_pass_actor_call": first_pass,
+                "actor_calls_after_first_pass": len(completed_audit) - first_pass if first_pass else None,
+                "latency_ms": sum(row.get("delivery_report_check_ms", 0) for row in completed_audit),
+            }
         result["strict_audit"] = {
             "calls": len(completed_audit), "retries": retries,
             "all_strict": bool(completed_audit) and all(

@@ -18,6 +18,8 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from .delivery_report_check import CHECK_ENV, CONTAINER_FILE, DELIVERY_TASK
+
 
 def image_mount_to_run_bind(
     mount: dict[str, Any],
@@ -234,6 +236,10 @@ if WorkBuddyDockerEnvironment is not None:
             self._office_session_id = session_id
             self._office_project = _compose_project(self._office_session_id)
             self._office_cleanup_report = run_root / "docker-lifecycle.jsonl"
+            self._delivery_report_check = (
+                is_agent and os.environ.get(CHECK_ENV) == "1"
+                and os.environ.get("WB_OFFICE_TASK_ID") == DELIVERY_TASK
+            )
 
         async def start(self, force_build: bool) -> None:
             """Reject collisions before Harbor creates or reuses any Docker object."""
@@ -242,6 +248,19 @@ if WorkBuddyDockerEnvironment is not None:
                 raise ValueError("WorkBuddy tasks must not keep containers")
             _require_fresh_project(self._office_project)
             await super().start(force_build=force_build)
+            if self._delivery_report_check:
+                try:
+                    containers = _docker_ids(
+                        "ps", "--no-trunc", "-q", "--filter",
+                        f"label=com.docker.compose.project={self._office_project}",
+                        "--filter", "label=com.docker.compose.service=main",
+                    )
+                    if len(containers) == 1:
+                        container = next(iter(containers))
+                        (self._office_run_root / CONTAINER_FILE).write_text(container + "\n", encoding="ascii")
+                except (OSError, subprocess.SubprocessError):
+                    # The bridge records the check as unavailable and continues.
+                    pass
 
         async def _ensure_egress_control_sidecar_image_built(self) -> None:
             """Optionally build Harbor's unchanged egress sidecar from a verified local base.
