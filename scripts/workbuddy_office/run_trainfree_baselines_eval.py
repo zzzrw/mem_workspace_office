@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Paired multi-group evaluation runner for train-free WorkBuddy Office baselines.
+"""Paired multi-group evaluation runner for WorkBuddy Office baselines.
 
-Runs selected baseline groups (``full``, ``obs_masking``, ``acon``, ``acm``)
+Runs selected groups (``full``, ``obs_masking``, ``acon``, ``acm``, ``comem``)
 across Office tasks (default: ``dev-regression`` 4 tasks), aggregates per-task
 and group-level metrics (reward, normal termination, KV-cache effective input
 cost units, memory overhead, wall time), and writes ``summary.json`` and
@@ -220,7 +220,7 @@ def resolve_groups(
             raise ValueError(f"invalid group name: {name!r}")
         if name in seen:
             raise ValueError(f"duplicate group name: {name!r}")
-        if baseline not in {"full", "obs_masking", "acon", "acm"}:
+        if baseline not in {"full", "obs_masking", "acon", "acm", "comem"}:
             raise ValueError(f"unsupported baseline {baseline!r} in group {name!r}")
         if not isinstance(extra_args, list) or not all(isinstance(x, str) for x in extra_args):
             raise ValueError(f"extra_args must be a list of strings in group {name!r}")
@@ -285,7 +285,7 @@ def build_trial_env(
     env["WB_OFFICE_API_KEY_ENV"] = api_key_env
     env["WB_OFFICE_ACTOR_FINISH_GUIDANCE"] = "0"
     env.setdefault("WB_OFFICE_UPSTREAM_TIMEOUT_SECONDS", "300")
-    if group["baseline"] in {"acon", "acm"}:
+    if group["baseline"] in {"acon", "acm", "comem"}:
         if not memory_base_url or not memory_model or not memory_api_key:
             raise RuntimeError(
                 f"Group {group['name']!r} ({group['baseline']}) requires "
@@ -481,7 +481,7 @@ def extract_task_record(
         "query_memory_count": int(mem.get("query_memory_count", 0) or 0),
         "archive_count": int(mem.get("archive_count", 0) or 0),
         "covered_turns": mem.get("covered_turns"),
-        "rejected_count": int(mem.get("rejected_count", 0) or 0),
+        "rejected_count": int(mem.get("rejected_count", mem.get("rejected_summary_count", 0)) or 0),
         "memory_prompt_tokens": int(mem.get("memory_prompt_tokens", 0) or 0),
         "memory_completion_tokens": int(mem.get("memory_completion_tokens", 0) or 0),
         "memory_latency_ms_total": int(mem.get("memory_latency_ms_total", 0) or 0),
@@ -558,10 +558,20 @@ def aggregate_group_metrics(task_records: list[dict[str, Any]]) -> dict[str, Any
 
 def render_comparison_markdown(summary: dict[str, Any]) -> str:
     """Render a human-readable Markdown comparison table from ``summary.json``."""
+    has_comem = any(
+        group.get("baseline") == "comem" for group in summary.get("groups", {}).values()
+    )
+    title = "Office Baselines Paired Evaluation" if has_comem else "Train-Free Office Baselines Paired Evaluation"
+    memory_models = {
+        group.get("memory_model")
+        for group in summary.get("groups", {}).values()
+        if group.get("memory_model")
+    }
+    memory_label = ", ".join(sorted(memory_models)) or summary["config"].get("memory_model") or "N/A"
     lines = [
-        f"# Train-Free Office Baselines Paired Evaluation ({summary.get('run_dir', '')})",
+        f"# {title} ({summary.get('run_dir', '')})",
         "",
-        f"- Actor: `{summary['config']['actor_model']}` | Memory: `{summary['config'].get('memory_model') or 'N/A'}`",
+        f"- Actor: `{summary['config']['actor_model']}` | Memory: `{memory_label}`",
         f"- Tasks ({len(summary['config']['tasks'])}): {', '.join(summary['config']['tasks'])}",
         "",
         "## Group Summary",
@@ -1064,6 +1074,8 @@ def merge_run_summaries(summary_paths: list[Path], output_dir: Path) -> dict[str
         for gname, gdata in (s.get("groups") or {}).items():
             if gname in merged_groups:
                 raise ValueError(f"duplicate group {gname!r} while merging summaries")
+            if gdata.get("baseline") in {"acon", "acm", "comem"} and not gdata.get("memory_model"):
+                gdata = {**gdata, "memory_model": cfg.get("memory_model")}
             merged_groups[gname] = gdata
             merged_group_configs.append({
                 "name": gname,

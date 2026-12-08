@@ -740,11 +740,35 @@ async def _call_upstream_actor(
                     headers={"Authorization": f"Bearer {key}"},
                 )
             if response.status_code != 200:
-                retryable = response.status_code in {408, 429, 500, 502, 503, 504} and attempt < 2
+                quota_exhausted = response.status_code == 402
+                if response.status_code in {400, 403, 429}:
+                    try:
+                        failure = response.json()
+                    except ValueError:
+                        failure = {}
+                    if isinstance(failure, dict):
+                        error = failure.get("error")
+                        if not isinstance(error, dict):
+                            error = failure
+                        code = str(error.get("code", "")).lower()
+                        message = str(error.get("message", "")).lower()
+                        quota_exhausted = code in {
+                            "allocationquota.freetieronly", "arrearage", "budgetlimitexceeded",
+                            "prepaidbilloverdue", "postpaidbilloverdue", "insufficient_quota",
+                        } or (
+                            code == "throttling.allocationquota"
+                            and "free allocated quota exceeded" in message
+                        )
+                retryable = (
+                    not quota_exhausted
+                    and response.status_code in {408, 429, 500, 502, 503, 504}
+                    and attempt < 2
+                )
                 _audit({
                     "status": "upstream_retry" if retryable else "upstream_rejected",
                     "audit_request_id": audit_request_id,
                     "http_status": response.status_code,
+                    "quota_exhausted": quota_exhausted,
                     "attempt": attempt + 1,
                     "strict_tools": len(upstream["tools"]),
                     "thinking": True,
