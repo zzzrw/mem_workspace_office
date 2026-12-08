@@ -60,6 +60,7 @@
 ## 4. 全量 50 题（200/200 trials）正式配对评测结果
 
 - **归档路径**：`/data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/`（[summary.json](file:///data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/summary.json) · [comparison.md](file:///data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/comparison.md)）
+- 每组的单题目录保留 `trial-trajectory.jsonl`，与 `report.json` 和 `strict-audit.jsonl` 同目录。按任务查找的方法和服务器读取权限见[原始轨迹归档](../scripts/workbuddy_office/README.md#原始轨迹归档)。
 - **运行前审计与修复**：
   - 提交 `3db8891` 补全峰值上下文（`max_prompt_tokens` / `mean_prompt_tokens_per_call`）、`by_category`、临时 `harness-rootfs.tar` / `.workspace/tmp/staged/` 清理、跨盘 `--archive-dir` 与 `--merge-summaries`。
   - Codex 只读审计（[codex-audit-pre-full50.md](../runs/codex-audit-pre-full50.md)）指出 1 个 P0 与 5 个 P1 工程缺陷，全部在提交 `0a17224` 修复并通过 `232 passed, 1 skipped`（含 `test_stage0_runners.py`）：禁止重叠 staging/archive 根目录、禁止无 `--resume` 覆盖已有归档、原子跨盘归档与 `.archive-complete.json` 校验、超时先发 `SIGTERM` 留 90s 优雅清理、ACM 内部虚拟轮次不误计入 `hit_max_turns`、未过审分数不计入均值。

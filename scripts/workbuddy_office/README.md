@@ -147,7 +147,25 @@ PYTHONPATH=src PYTHONDONTWRITEBYTECODE=1 \
 ## 50 题与结果核对
 
 - 单卡两路 smoke 让两个独立单题控制器共用一个 vLLM 端口。双卡 smoke 每卡运行一个模型副本，各用独立的端口和容器名。最近两题复测通过控制器设置了每题 600 秒的墙钟上限，`--max-turns` 单独限制 CBC 轮次。复测配置、排队指标和清理结果见[交接页](../../docs/experiment-handoff.md#摘要复测)。
-- `run_office_queue --dry-run` 可核对现有 Office 顺序队列的 50 个任务 ID。当前队列选择默认 full context，CoMem 批跑入口的状态见[当前交接](../../docs/experiment-handoff.md)。
+- `run_office_queue --dry-run` 可核对默认 Full Context 顺序队列的 50 个任务 ID。全量配对评测可用 `run_trainfree_baselines_eval --all-office-tasks`，配对评测器也支持配置 `comem` 组。
 - 每题查看 `report.json` 的评分、strict 审计和 Docker 清理。进一步定位用 `strict-audit.jsonl`、`trial-trajectory.jsonl`、`docker-lifecycle.jsonl` 和工作簿等原始产物。运行中断和模型调用失败分别记录，避免把只有 gate 输出的目录计作已评分。
 - `smoke_lifecycle.py` 是无模型的 Harbor/Docker 探针，可以核对启动、执行和清理。用模块方式运行，参数可通过 `-m scripts.workbuddy_office.smoke_lifecycle --help` 查询。真实得分用单题入口验证。
 - A/B/C 和历史定向重试的说明见[归档交接](../../docs/archive/2026-12-02-ablation-handoff.md)。当前 baseline 走本页入口。
+
+### 原始轨迹归档
+
+单题原始轨迹保存在 `trial-trajectory.jsonl`，与 `report.json`、`strict-audit.jsonl` 同目录。工作区的运行产物从 `runs/<run-id>/` 查找。下表列出截至 2026 年 12 月 8 日已核对的本机 `/data3` 归档。
+
+| 评测 | 归档根目录 | 原始轨迹 | 同机普通账号权限 |
+| --- | --- | ---: | --- |
+| 全量 train-free | `/data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/` | 200 份，Full Context、Obs Masking、ACON、ACM 各 50 份 | 原始轨迹可读。根目录的 `summary.json` 仅 `zrw` 可读 |
+| 全量 CoMem SFT v2 + GRPO | `/data3/zrw/workbuddy-office-runs/office-full50-grpo-20261207/` | 50 份 | 仅 `zrw` 可访问 |
+| Cap 重测 | `/data3/zrw/workbuddy-office-runs/office-cap-retest-20261207/` | 30 份 | 仅 `zrw` 可访问 |
+| Cap 256 重测 | `/data3/zrw/workbuddy-office-runs/office-cap256-retest-20261207/` | 11 份 | 仅 `zrw` 可访问 |
+
+例如，在全量 train-free 归档中查找同一任务的四组轨迹。
+
+```sh
+find /data3/zrw/workbuddy-office-runs/office-full50-trainfree-20261207/ \
+  -type f -path '*/workbuddy-office-strict-single-*-analyst-forecast-extract-L3-018/trial-trajectory.jsonl'
+```
